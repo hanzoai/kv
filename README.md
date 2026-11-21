@@ -1,5 +1,7 @@
 # KV client for Go
 
+[![Open in Hanzo](https://hanzo.app/badges/open-in-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/kv-go&ref=main&action=open) [![Edit with Hanzo](https://hanzo.app/badges/edit-with-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/kv-go&ref=main&action=edit) [![Deploy with Hanzo](https://hanzo.app/badges/deploy-with-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/kv-go&ref=main&action=deploy)
+
 [![build workflow](https://github.com/kv/go-kv/actions/workflows/build.yml/badge.svg)](https://github.com/kv/go-kv/actions)
 [![PkgGoDev](https://pkg.go.dev/badge/github.com/kv/go-kv/v9)](https://pkg.go.dev/github.com/kv/go-kv/v9?tab=doc)
 [![Documentation](https://img.shields.io/badge/kv-documentation-informational)](https://kv.io/docs/latest/develop/clients/go/)
