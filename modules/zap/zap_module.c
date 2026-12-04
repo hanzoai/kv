@@ -4,8 +4,11 @@
  * Adds native ZAP support to hanzo/kv. Listens on port 9653 for ZAP
  * binary connections and translates to KV commands.
  *
- * Load with: MODULE LOAD /path/to/zap.so [PORT 9653]
+ * Load with: MODULE LOAD /path/to/zap.so [PORT 9653 | --port 9653 | --port=9653]
+ * Or configure default port via KV_ZAP_PORT environment variable (default: 9653).
  */
+#define _POSIX_C_SOURCE 200809L
+
 #include "valkeymodule.h"
 #include "zap_protocol.h"
 
@@ -15,13 +18,25 @@
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
+#include <strings.h>
+#include <stdlib.h>
 #include <stdio.h>
 
 static int zap_port = 9653;
 static volatile int zap_running = 0;
 static pthread_t zap_thread;
 static int zap_server_fd = -1;
-static ValkeyModuleCtx *module_ctx = NULL;
+
+static int parse_port(const char *s, int *out_port) {
+    if (!s || *s == '\0') return 0;
+    char *end = NULL;
+    errno = 0;
+    long val = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || val < 1 || val > 65535)
+        return 0;
+    *out_port = (int)val;
+    return 1;
+}
 
 /*
  * Extract a string value for a given key from a JSON object.
@@ -101,8 +116,14 @@ static int json_extract_string_array(const char *json, const char *key,
 
         if (count >= capacity) {
             capacity *= 2;
-            args = realloc(args, sizeof(char *) * capacity);
-            if (!args) { *out_args = NULL; return 0; }
+            char **new_args = realloc(args, sizeof(char *) * (size_t)capacity);
+            if (!new_args) {
+                for (int i = 0; i < count; i++) free(args[i]);
+                free(args);
+                *out_args = NULL;
+                return 0;
+            }
+            args = new_args;
         }
         args[count] = malloc(len + 1);
         if (args[count]) {
@@ -263,61 +284,70 @@ static void handle_message(int client_fd, const uint8_t *data, size_t len) {
                     status = 500;
                 }
             } else {
-                /* Build ValkeyModuleString array for args */
-                ValkeyModuleString **rm_args = malloc(sizeof(ValkeyModuleString *) * argc);
+                /* Build ValkeyModuleString array for args (up to 8 arguments) */
+                int call_argc = argc > 8 ? 8 : argc;
+                ValkeyModuleString **rm_args = malloc(sizeof(ValkeyModuleString *) * (size_t)call_argc);
                 if (rm_args) {
                     /* Build format string: "sss..." one 's' per arg */
-                    char *fmt = malloc(argc + 1);
-                    int i;
-                    for (i = 0; i < argc; i++) {
-                        rm_args[i] = ValkeyModule_CreateString(ctx, args[i], strlen(args[i]));
-                        fmt[i] = 's';
-                    }
-                    fmt[argc] = '\0';
-
-                    ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, cmd_str, fmt,
-                        argc >= 1 ? rm_args[0] : NULL,
-                        argc >= 2 ? rm_args[1] : NULL,
-                        argc >= 3 ? rm_args[2] : NULL,
-                        argc >= 4 ? rm_args[3] : NULL,
-                        argc >= 5 ? rm_args[4] : NULL,
-                        argc >= 6 ? rm_args[5] : NULL,
-                        argc >= 7 ? rm_args[6] : NULL,
-                        argc >= 8 ? rm_args[7] : NULL);
-
-                    for (i = 0; i < argc; i++)
-                        ValkeyModule_FreeString(ctx, rm_args[i]);
-                    free(rm_args);
-                    free(fmt);
-
-                    if (reply) {
-                        int rtype = ValkeyModule_CallReplyType(reply);
-                        if (rtype == VALKEYMODULE_REPLY_STRING) {
-                            size_t rlen;
-                            const char *rval = ValkeyModule_CallReplyStringPtr(reply, &rlen);
-                            snprintf(result_buf, sizeof(result_buf),
-                                     "{\"result\":\"%.*s\"}", (int)rlen, rval);
-                            result = result_buf;
-                        } else if (rtype == VALKEYMODULE_REPLY_INTEGER) {
-                            long long ival = ValkeyModule_CallReplyInteger(reply);
-                            snprintf(result_buf, sizeof(result_buf),
-                                     "{\"result\":%lld}", ival);
-                            result = result_buf;
-                        } else if (rtype == VALKEYMODULE_REPLY_ERROR) {
-                            size_t rlen;
-                            const char *rval = ValkeyModule_CallReplyStringPtr(reply, &rlen);
-                            snprintf(result_buf, sizeof(result_buf),
-                                     "{\"error\":\"%.*s\"}", (int)rlen, rval);
-                            result = result_buf;
-                            status = 400;
-                        } else {
-                            result = "{\"result\":\"ok\"}";
+                    char *fmt = malloc((size_t)call_argc + 1);
+                    if (fmt) {
+                        int i;
+                        for (i = 0; i < call_argc; i++) {
+                            rm_args[i] = ValkeyModule_CreateString(ctx, args[i], strlen(args[i]));
+                            fmt[i] = 's';
                         }
-                        ValkeyModule_FreeCallReply(reply);
+                        fmt[call_argc] = '\0';
+
+                        ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, cmd_str, fmt,
+                            call_argc >= 1 ? rm_args[0] : NULL,
+                            call_argc >= 2 ? rm_args[1] : NULL,
+                            call_argc >= 3 ? rm_args[2] : NULL,
+                            call_argc >= 4 ? rm_args[3] : NULL,
+                            call_argc >= 5 ? rm_args[4] : NULL,
+                            call_argc >= 6 ? rm_args[5] : NULL,
+                            call_argc >= 7 ? rm_args[6] : NULL,
+                            call_argc >= 8 ? rm_args[7] : NULL);
+
+                        for (i = 0; i < call_argc; i++)
+                            ValkeyModule_FreeString(ctx, rm_args[i]);
+                        free(fmt);
+
+                        if (reply) {
+                            int rtype = ValkeyModule_CallReplyType(reply);
+                            if (rtype == VALKEYMODULE_REPLY_STRING) {
+                                size_t rlen;
+                                const char *rval = ValkeyModule_CallReplyStringPtr(reply, &rlen);
+                                snprintf(result_buf, sizeof(result_buf),
+                                         "{\"result\":\"%.*s\"}", (int)rlen, rval);
+                                result = result_buf;
+                            } else if (rtype == VALKEYMODULE_REPLY_INTEGER) {
+                                long long ival = ValkeyModule_CallReplyInteger(reply);
+                                snprintf(result_buf, sizeof(result_buf),
+                                         "{\"result\":%lld}", ival);
+                                result = result_buf;
+                            } else if (rtype == VALKEYMODULE_REPLY_ERROR) {
+                                size_t rlen;
+                                const char *rval = ValkeyModule_CallReplyStringPtr(reply, &rlen);
+                                snprintf(result_buf, sizeof(result_buf),
+                                         "{\"error\":\"%.*s\"}", (int)rlen, rval);
+                                result = result_buf;
+                                status = 400;
+                            } else {
+                                result = "{\"result\":\"ok\"}";
+                            }
+                            ValkeyModule_FreeCallReply(reply);
+                        } else {
+                            result = "{\"error\":\"command failed\"}";
+                            status = 500;
+                        }
                     } else {
-                        result = "{\"error\":\"command failed\"}";
+                        result = "{\"error\":\"out of memory\"}";
                         status = 500;
                     }
+                    free(rm_args);
+                } else {
+                    result = "{\"error\":\"out of memory\"}";
+                    status = 500;
                 }
             }
 
@@ -402,15 +432,34 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_Init(ctx, "zap", 1, VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
-    module_ctx = ctx;
+    zap_port = 9653;
 
-    /* Parse optional PORT argument */
-    if (argc >= 2) {
-        const char *arg0 = ValkeyModule_StringPtrLen(argv[0], NULL);
-        if (strcasecmp(arg0, "PORT") == 0) {
-            long long port;
-            if (ValkeyModule_StringToLongLong(argv[1], &port) == VALKEYMODULE_OK)
-                zap_port = (int)port;
+    /* Check KV_ZAP_PORT environment variable fallback */
+    const char *env_port = getenv("KV_ZAP_PORT");
+    if (env_port) {
+        int parsed = 0;
+        if (parse_port(env_port, &parsed))
+            zap_port = parsed;
+        else
+            ValkeyModule_Log(ctx, "warning", "zap: ignoring invalid KV_ZAP_PORT='%s'", env_port);
+    }
+
+    /* Parse optional port arguments: PORT <n>, --port <n>, or --port=<n> */
+    for (int i = 0; i < argc; i++) {
+        const char *arg = ValkeyModule_StringPtrLen(argv[i], NULL);
+        if ((strcasecmp(arg, "PORT") == 0 || strcmp(arg, "--port") == 0) && i + 1 < argc) {
+            const char *val = ValkeyModule_StringPtrLen(argv[++i], NULL);
+            int parsed = 0;
+            if (parse_port(val, &parsed))
+                zap_port = parsed;
+            else
+                ValkeyModule_Log(ctx, "warning", "zap: ignoring invalid port argument '%s'", val);
+        } else if (strncmp(arg, "--port=", 7) == 0) {
+            int parsed = 0;
+            if (parse_port(arg + 7, &parsed))
+                zap_port = parsed;
+            else
+                ValkeyModule_Log(ctx, "warning", "zap: ignoring invalid port argument '%s'", arg);
         }
     }
 

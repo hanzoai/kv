@@ -79,7 +79,7 @@ static inline const uint8_t *zap_read_bytes(const uint8_t *data, size_t data_len
 
 static inline uint8_t *zap_build_response(uint32_t status, const uint8_t *body,
                                             uint32_t body_len, uint32_t *out_size) {
-    uint32_t total = (ZAP_HEADER_SIZE + 20 + body_len + 7) & ~7;
+    uint32_t total = (ZAP_HEADER_SIZE + 20 + body_len + 7) & ~7U;
     uint8_t *buf = (uint8_t *)calloc(1, total);
     if (!buf) { *out_size = 0; return NULL; }
     memcpy(buf, ZAP_MAGIC, ZAP_MAGIC_LEN);

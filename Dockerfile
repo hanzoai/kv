@@ -20,7 +20,11 @@ COPY . .
 
 # `make` descends into src/, which emits kv-server, kv-cli and kv-benchmark;
 # kv-sentinel, kv-check-aof and kv-check-rdb install as symlinks to kv-server.
-RUN make -j"$(nproc)" BUILD_TLS=yes && make install PREFIX=/usr/local
+# Also build and install the native ZAP module to /usr/lib/kv/modules/zap.so.
+RUN make -j"$(nproc)" BUILD_TLS=yes && make install PREFIX=/usr/local \
+ && make -C modules/zap \
+ && mkdir -p /usr/lib/kv/modules \
+ && install -m 0755 modules/zap/zap.so /usr/lib/kv/modules/zap.so
 
 FROM alpine:${ALPINE_VERSION}
 
@@ -35,6 +39,7 @@ RUN apk add --no-cache libssl3 libcrypto3 \
 
 # The whole directory, so the symlinks to kv-server arrive as symlinks.
 COPY --from=build /usr/local/bin/ /usr/local/bin/
+COPY --from=build /usr/lib/kv/modules/zap.so /usr/lib/kv/modules/zap.so
 
 # `kv` is the interactive client, so `docker exec -it <c> kv` opens a shell.
 # `kvd` is the daemon, matching luxd / hanzod / zood — the fleet names a
@@ -47,10 +52,10 @@ RUN ln -sf /usr/local/bin/kv-cli /usr/local/bin/kv \
 USER hanzo
 WORKDIR /data
 VOLUME /data
-EXPOSE 6379
+EXPOSE 6379 9653
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
     CMD kv ping | grep -q PONG || exit 1
 
 ENTRYPOINT ["kvd"]
-CMD ["--bind", "0.0.0.0", "--dir", "/data", "--maxmemory-policy", "allkeys-lru", "--protected-mode", "no"]
+CMD ["--bind", "0.0.0.0", "--dir", "/data", "--maxmemory-policy", "allkeys-lru", "--protected-mode", "no", "--loadmodule", "/usr/lib/kv/modules/zap.so"]
