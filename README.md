@@ -38,7 +38,7 @@
 ### Docker
 
 ```bash
-docker run -d --name hanzo-kv -p 6379:6379 ghcr.io/hanzoai/kv
+docker run -d --name hanzo-kv -p 6379:6379 -p 9653:9653 ghcr.io/hanzoai/kv:9.1.0
 ```
 
 ### Connect
@@ -112,25 +112,28 @@ kv-server --port 6379 --maxmemory 256mb --appendonly yes
 
 ## ZAP Binary Protocol
 
-Hanzo KV can speak [ZAP](https://github.com/luxfi/zap) natively on port **9653**
+Hanzo KV speaks [ZAP](https://github.com/luxfi/zap) natively on port **9653**
 via the module in `modules/zap` — no sidecar needed. ZAP is a zero-copy binary
 protocol that's 17x faster than JSON-RPC with 11x less memory usage.
 
-> **Status: source-only, NOT in the published image.** `modules/zap` builds with
-> its own Makefile but is wired into no parent build, so `ghcr.io/hanzoai/kv:9`
-> ships without `zap.so` — a running instance reports an empty `MODULE LIST` and
-> listens on 6379 only. Enabling it means building the module in the image and
-> loading it as below. Until that lands, treat KV as RESP-only and do not write
-> clients against 9653.
+`ghcr.io/hanzoai/kv:9.1.0` ships with `/usr/lib/kv/modules/zap.so` compiled
+into the image and enabled by default on port **9653**.
 
-### Enable ZAP
+### Configure ZAP
 
-Build `modules/zap`, then load it:
+When running from source or customizing the port:
 
 ```bash
-kv-server --loadmodule /path/to/zap.so
-# or with custom port:
-kv-server --loadmodule /path/to/zap.so PORT 9653
+# Build module
+make -C modules/zap
+
+# Load with default port (9653, or KV_ZAP_PORT env var):
+kv-server --loadmodule /usr/lib/kv/modules/zap.so
+
+# Or override the port on the CLI (use PORT <n>; or --port / --port= in kv.conf or MODULE LOAD):
+kv-server --loadmodule /usr/lib/kv/modules/zap.so PORT 9653
+# In kv.conf:
+#   loadmodule /usr/lib/kv/modules/zap.so --port=9653
 ```
 
 ### ZAP Operations

@@ -1,17 +1,17 @@
 # hanzoai/kv — the Valkey-derived key/value server. C, built with make.
 #
-# Gate only. The image is already built and pushed by the native builder in this
-# repo (.hanzo/workflows/deploy.yml → ghcr.io/hanzoai/kv), so declaring `images:`
-# here would publish a second copy of the same commit under a different tag.
-# What was missing is proof the source compiles, which is exactly what a C repo
-# needs and had none of.
+# Built and published as multi-arch (linux/amd64, linux/arm64) via
+# hanzoai/ci/.github/workflows/build.yml@v1 (called by .github/workflows/cicd.yml).
 #
-# The compiler provision is part of the assertion, not setup around it: the
-# reusable installs gcc only for Go callers (it keys on go.mod), and this repo is
-# C, so without it the gate would be reporting on the runner image instead of on
-# the code. `make` builds deps/ (jemalloc, lua, fpconv, hdr_histogram) first, so
-# a broken vendored dep fails here too. The version probe is the proof the link
-# step actually produced a server, not just object files.
+# The test gate proves both the C server (including deps/) and the native ZAP
+# module (modules/zap/zap.so) compile cleanly on Linux.
+version: 9.1.0
+images:
+  - name: kv
+    context: .
+    dockerfile: Dockerfile
+    repo: ghcr.io/hanzoai/kv
+
 test:
   - name: build
     run: |
@@ -21,4 +21,6 @@ test:
         sudo apt-get install -y -qq build-essential
       }
       make -j"$(nproc)"
+      make -C modules/zap
+      test -f modules/zap/zap.so
       ./src/kv-server --version
