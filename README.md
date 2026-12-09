@@ -179,3 +179,7 @@ Full documentation is available at [docs.hanzo.ai](https://docs.hanzo.ai).
 BSD-3-Clause
 
 Copyright (c) 2024-2026 Hanzo AI Inc. All rights reserved.
+
+## Hanzo Consensus architecture
+
+Retain native replication, persistence and qualified Sentinel failover until Hanzo Consensus integration demonstrates equivalent safety. Do not run two independent writer authorities for a group. Enforce fencing at the mutation boundary; qualify RPO, partitions and recovery. Async replication alone does not establish zero loss. See [HIP-0125](https://github.com/hanzoai/hips/blob/main/HIPs/hip-0125-consensus-plugin-placement-platform.md). This is the target integration contract, not a claim of shipped implementation.
