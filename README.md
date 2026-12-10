@@ -179,3 +179,7 @@ Full documentation is available at [docs.hanzo.ai](https://docs.hanzo.ai).
 BSD-3-Clause
 
 Copyright (c) 2024-2026 Hanzo AI Inc. All rights reserved.
+
+## Hanzo HA & Quasar Consensus architecture
+
+Hanzo KV (`hanzoai/kv`) retains native replication, persistence and qualified Sentinel failover until integration with Hanzo HA (`hanzoai/ha`, backed by native Quasar consensus from `github.com/luxfi/consensus/protocol/quasar`, with `hanzoai/kine` as the Kubernetes compatibility adapter) demonstrates equivalent safety. Rendezvous hashing in `hanzoai/ha` proposes placement preferences only; Quasar/Kine coordination provides fenced writer ownership. Hanzo Ingress (`hanzoai/ingress`, retiring and absorbing `hanzo-ha-proxy`) owns L4/L7 traffic routing. Do not run two independent writer authorities for a group. Enforce fencing at the mutation boundary; qualify RPO, partitions and recovery. Async replication alone does not establish zero loss. See [HIP-0125](https://github.com/hanzoai/hips/blob/main/HIPs/hip-0125-consensus-plugin-placement-platform.md). This is the target integration contract, not a claim of shipped implementation.
