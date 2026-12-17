@@ -318,7 +318,7 @@ func verifyPurePQStaticCerts(cfg *tls.Config) error {
 	return nil
 }
 
-func parseMLDSACAPEM(pemBytes []byte) (allMLDSA bool, count int, err error) {
+func parseMLDSACAPEM(pemBytes []byte, fleet bool) (allMLDSA bool, count int, err error) {
 	allMLDSA = true
 	rest := pemBytes
 	for {
@@ -335,6 +335,9 @@ func parseMLDSACAPEM(pemBytes []byte) (allMLDSA bool, count int, err error) {
 			return false, count, err
 		}
 		count++
+		if fleet && !fleetCert(parsed, true) {
+			return false, count, fmt.Errorf("%w: native trust anchors require ML-DSA-65 or ML-DSA-87", ErrInvalidConfig)
+		}
 		if !transport.IsPQCert(parsed) {
 			allMLDSA = false
 		}
@@ -349,17 +352,20 @@ func parseMLDSACAPEM(pemBytes []byte) (allMLDSA bool, count int, err error) {
 // for the strict PQ ZAP listener. Automatically enables Pure-PQ (MLKEM1024 + ML-DSA)
 // when all loaded certificates are ML-DSA.
 func LoadServerTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
-	tlsCfg, _, err := loadServerTLSConfig(certFile, keyFile, caFile, false, false)
+	tlsCfg, _, err := loadServerTLSConfig(certFile, keyFile, caFile, false, false, false)
 	return tlsCfg, err
 }
 
 // LoadServerTLSConfigForConfig loads the ZAP server TLS config honoring explicit
 // KV_ZAP_PURE_PQ or auto-enabling Pure-PQ when the configured certificates are ML-DSA.
 func LoadServerTLSConfigForConfig(cfg Config) (*tls.Config, bool, error) {
-	return loadServerTLSConfig(cfg.ZAPTLSCert, cfg.ZAPTLSKey, cfg.ZAPTLSCA, cfg.ZAPPurePQ, cfg.zapPurePQSet)
+	if err := cfg.validateFleetPQ(); err != nil {
+		return nil, false, err
+	}
+	return loadServerTLSConfig(cfg.ZAPTLSCert, cfg.ZAPTLSKey, cfg.ZAPTLSCA, cfg.ZAPPurePQ, cfg.zapPurePQSet, cfg.fleetPQ)
 }
 
-func loadServerTLSConfig(certFile, keyFile, caFile string, explicitPurePQ, purePQSet bool) (*tls.Config, bool, error) {
+func loadServerTLSConfig(certFile, keyFile, caFile string, explicitPurePQ, purePQSet, fleet bool) (*tls.Config, bool, error) {
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		return nil, false, fmt.Errorf("load ZAP TLS keypair: %w", err)
@@ -382,7 +388,7 @@ func loadServerTLSConfig(certFile, keyFile, caFile string, explicitPurePQ, pureP
 			return nil, false, fmt.Errorf("parse ZAP client CA %s: no valid PEM certificates", caFile)
 		}
 		var caCount int
-		caMLDSA, caCount, err = parseMLDSACAPEM(pemBytes)
+		caMLDSA, caCount, err = parseMLDSACAPEM(pemBytes, fleet)
 		if err != nil || caCount == 0 {
 			return nil, false, fmt.Errorf("parse ZAP client CA %s: %w", caFile, err)
 		}
@@ -401,7 +407,15 @@ func loadServerTLSConfig(certFile, keyFile, caFile string, explicitPurePQ, pureP
 		if caFile != "" && !caMLDSA {
 			return nil, false, fmt.Errorf("%w: ZAP client CA contains non-ML-DSA certificate", transport.ErrPurePQRequired)
 		}
-		return transport.PurePQTLSConfig(cfg), true, nil
+		cfg = transport.PurePQTLSConfig(cfg)
+		if fleet {
+			strict, err := fleetTLS(cfg, true)
+			if err != nil {
+				return nil, false, err
+			}
+			cfg = strict
+		}
+		return cfg, true, nil
 	}
 	return transport.PQTLSConfig(cfg), false, nil
 }
@@ -410,7 +424,7 @@ func loadServerTLSConfig(certFile, keyFile, caFile string, explicitPurePQ, pureP
 // hanzod Quasar (:2379) when TLS material is configured. Automatically pins
 // Pure-PQ (MLKEM1024 + ML-DSA) when loaded certificates are ML-DSA.
 func LoadClientTLSConfig(caFile, certFile, keyFile, serverName string, insecureSkipVerify bool) (*tls.Config, error) {
-	tlsCfg, _, err := loadClientTLSConfig(caFile, certFile, keyFile, serverName, insecureSkipVerify, false, false)
+	tlsCfg, _, err := loadClientTLSConfig(caFile, certFile, keyFile, serverName, insecureSkipVerify, false, false, false)
 	return tlsCfg, err
 }
 
@@ -418,9 +432,12 @@ func LoadClientTLSConfig(caFile, certFile, keyFile, serverName string, insecureS
 // KV_HA_PURE_PQ / HANZO_HA_PURE_PQ (or auto-enabling Pure-PQ when HA TLS certs
 // are ML-DSA) and failing closed if PurePQ/RequirePQ is requested without TLS.
 func BuildKineConfig(cfg Config) (kine.Config, error) {
+	if err := cfg.validateFleetPQ(); err != nil {
+		return kine.Config{}, err
+	}
 	haTLS, purePQ, err := loadClientTLSConfig(
 		cfg.HATLSCA, cfg.HATLSCert, cfg.HATLSKey, cfg.HATLSServer, cfg.HATLSInsecure,
-		cfg.HAPurePQ, cfg.haPurePQSet,
+		cfg.HAPurePQ, cfg.haPurePQSet, cfg.fleetPQ,
 	)
 	if err != nil {
 		return kine.Config{}, err
@@ -436,7 +453,7 @@ func BuildKineConfig(cfg Config) (kine.Config, error) {
 	}, nil
 }
 
-func loadClientTLSConfig(caFile, certFile, keyFile, serverName string, insecureSkipVerify, explicitPurePQ, purePQSet bool) (*tls.Config, bool, error) {
+func loadClientTLSConfig(caFile, certFile, keyFile, serverName string, insecureSkipVerify, explicitPurePQ, purePQSet, fleet bool) (*tls.Config, bool, error) {
 	if caFile == "" && certFile == "" && keyFile == "" && !insecureSkipVerify {
 		if purePQSet && explicitPurePQ {
 			return nil, true, kine.ErrPQConfigRequired
@@ -458,7 +475,7 @@ func loadClientTLSConfig(caFile, certFile, keyFile, serverName string, insecureS
 		if !pool.AppendCertsFromPEM(pemBytes) {
 			return nil, false, fmt.Errorf("parse HA TLS CA %s: no valid PEM certificates", caFile)
 		}
-		caMLDSA, caCount, err := parseMLDSACAPEM(pemBytes)
+		caMLDSA, caCount, err := parseMLDSACAPEM(pemBytes, fleet)
 		if err != nil || caCount == 0 {
 			return nil, false, fmt.Errorf("parse HA TLS CA %s: %w", caFile, err)
 		}
@@ -495,7 +512,15 @@ func loadClientTLSConfig(caFile, certFile, keyFile, serverName string, insecureS
 		if hasCertOrCA && !allMLDSA {
 			return nil, false, fmt.Errorf("%w: %w: HA TLS configuration contains non-ML-DSA certificate", transport.ErrPurePQRequired, kine.ErrNonPQCertificate)
 		}
-		return kine.PurePQTLSConfig(cfg), true, nil
+		cfg = kine.PurePQTLSConfig(cfg)
+		if fleet {
+			strict, err := fleetTLS(cfg, false)
+			if err != nil {
+				return nil, false, err
+			}
+			cfg = strict
+		}
+		return cfg, true, nil
 	}
 	return kine.PQTLSConfig(cfg), false, nil
 }

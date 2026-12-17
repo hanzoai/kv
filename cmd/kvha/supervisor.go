@@ -54,8 +54,10 @@ const (
 	RoleDemoted Role = "demoted"
 )
 
-// Config holds canonical Hanzo KV HA configuration loaded strictly from KV_* and HANZO_HA_* env vars.
+// Config holds the KV HA and native fleet settings loaded from the environment.
 type Config struct {
+	fleetPQ bool
+
 	NodeID             string
 	AdvertiseAddr      string
 	LocalAddr          string
@@ -256,6 +258,24 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		cfg.ZAPPQListen = ""
 	}
 
+	// The native fleet suite requires mutual authentication on both TLS legs.
+	switch get("HANZO_PQ_CRYPTO_SUITE") {
+	case "":
+	case "mlkem1024-mldsa65":
+		for _, name := range []string{"HANZO_HA_REQUIRE_PQ", "HANZO_HA_PURE_PQ", "KV_HA_PURE_PQ", "KV_ZAP_PURE_PQ", "HANZO_ZAP_REQUIRE_PQ"} {
+			if raw := get(name); raw != "" {
+				if enabled, err := parseBool(raw); err != nil || !enabled {
+					return Config{}, fmt.Errorf("%w: %s conflicts with native fleet suite", ErrInvalidConfig, name)
+				}
+			}
+		}
+		cfg.fleetPQ = true
+		cfg.HARequirePQ, cfg.HAPurePQ, cfg.haPurePQSet = true, true, true
+		cfg.ZAPPurePQ, cfg.zapPurePQSet = true, true
+	default:
+		return Config{}, fmt.Errorf("%w: unsupported HANZO_PQ_CRYPTO_SUITE", ErrInvalidConfig)
+	}
+
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -264,6 +284,9 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 
 // Validate enforces required fields and safety invariants on Config.
 func (c Config) Validate() error {
+	if err := c.validateFleetPQ(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(c.NodeID) == "" {
 		return fmt.Errorf("%w: KV_NODE_ID is required", ErrInvalidConfig)
 	}
