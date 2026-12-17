@@ -32,7 +32,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	haTLS, err := LoadClientTLSConfig(cfg.HATLSCA, cfg.HATLSCert, cfg.HATLSKey, cfg.HATLSServer, cfg.HATLSInsecure)
+	kineCfg, err := BuildKineConfig(cfg)
 	if err != nil {
 		logger.Error("HA TLS configuration error", "err", err)
 		os.Exit(1)
@@ -47,17 +47,15 @@ func main() {
 		"lease_ttl", cfg.LeaseTTL.String(),
 		"renew_interval", cfg.RenewInterval.String(),
 		"min_replicas_to_write", cfg.MinReplicasToWrite,
-		"ha_require_pq", cfg.HARequirePQ,
+		"ha_require_pq", kineCfg.RequirePQ,
+		"ha_pure_pq", kineCfg.PurePQ,
 		"pq_zap_listen", cfg.ZAPPQListen,
+		"zap_pure_pq", cfg.ZAPPurePQ,
 		"zap_fence_writes", cfg.ZAPFenceWrites,
 		"managed_process", cfg.ManagedProcess,
 	)
 
-	store := kine.NewStore(kine.Config{
-		Endpoints: cfg.HAEndpoints,
-		TLSConfig: haTLS,
-		RequirePQ: cfg.HARequirePQ,
-	})
+	store := kine.NewStore(kineCfg)
 	defer store.Close()
 
 	kvClient := NewRESPClient(cfg.LocalAddr, cfg.Username, cfg.Password)
@@ -81,7 +79,7 @@ func main() {
 
 	var zapGW *PQZAPGateway
 	if cfg.ZAPPQListen != "" {
-		zapTLS, err := LoadServerTLSConfig(cfg.ZAPTLSCert, cfg.ZAPTLSKey, cfg.ZAPTLSCA)
+		zapTLS, zapPurePQ, err := LoadServerTLSConfigForConfig(cfg)
 		if err != nil {
 			logger.Error("PQ ZAP TLS configuration error", "err", err)
 			os.Exit(1)
@@ -90,6 +88,7 @@ func main() {
 			ListenAddr:      cfg.ZAPPQListen,
 			BackendAddr:     cfg.ZAPBackendAddr,
 			TLSConfig:       zapTLS,
+			PurePQ:          zapPurePQ,
 			FenceWrites:     cfg.ZAPFenceWrites,
 			WriteAuthorized: func() bool { return sup.Status().WriteAuthorized },
 			Logger:          logger,
