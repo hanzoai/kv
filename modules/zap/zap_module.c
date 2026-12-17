@@ -4,8 +4,8 @@
  * Adds native ZAP support to hanzo/kv. Listens on port 9653 for ZAP
  * binary connections and translates to KV commands.
  *
- * Load with: MODULE LOAD /path/to/zap.so [PORT 9653 | --port 9653 | --port=9653]
- * Or configure default port via KV_ZAP_PORT environment variable (default: 9653).
+ * Load with: MODULE LOAD /path/to/zap.so [PORT 9653 | --port 9653 | --port=9653] [BIND 127.0.0.1 | --bind 127.0.0.1 | --bind=127.0.0.1]
+ * Or configure via KV_ZAP_PORT (default: 9653) and KV_ZAP_BIND (default: 0.0.0.0).
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -15,6 +15,7 @@
 #include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
@@ -23,6 +24,7 @@
 #include <stdio.h>
 
 static int zap_port = 9653;
+static char zap_bind[64] = "0.0.0.0";
 static volatile int zap_running = 0;
 static pthread_t zap_thread;
 static int zap_server_fd = -1;
@@ -396,7 +398,11 @@ static void *zap_listener_thread(void *arg) {
 
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (inet_pton(AF_INET, zap_bind, &addr.sin_addr) != 1) {
+        close(zap_server_fd);
+        zap_server_fd = -1;
+        return NULL;
+    }
     addr.sin_port = htons(zap_port);
 
     if (bind(zap_server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
@@ -433,6 +439,20 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
 
     zap_port = 9653;
+    snprintf(zap_bind, sizeof(zap_bind), "0.0.0.0");
+
+    /* Check KV_ZAP_BIND environment variable (e.g. 127.0.0.1 behind PQ ZAP gateway).
+     * Fail closed if explicitly configured to an invalid IPv4 address. */
+    const char *env_bind = getenv("KV_ZAP_BIND");
+    if (env_bind && env_bind[0] != '\0') {
+        struct in_addr parsed_addr;
+        if (strlen(env_bind) >= sizeof(zap_bind) ||
+            inet_pton(AF_INET, env_bind, &parsed_addr) != 1) {
+            ValkeyModule_Log(ctx, "warning", "zap: invalid KV_ZAP_BIND='%s' (fail-closed)", env_bind);
+            return VALKEYMODULE_ERR;
+        }
+        snprintf(zap_bind, sizeof(zap_bind), "%s", env_bind);
+    }
 
     /* Check KV_ZAP_PORT environment variable fallback */
     const char *env_port = getenv("KV_ZAP_PORT");
@@ -444,7 +464,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
             ValkeyModule_Log(ctx, "warning", "zap: ignoring invalid KV_ZAP_PORT='%s'", env_port);
     }
 
-    /* Parse optional port arguments: PORT <n>, --port <n>, or --port=<n> */
+    /* Parse optional arguments: PORT/--port/--port= and BIND/--bind/--bind= */
     for (int i = 0; i < argc; i++) {
         const char *arg = ValkeyModule_StringPtrLen(argv[i], NULL);
         if ((strcasecmp(arg, "PORT") == 0 || strcmp(arg, "--port") == 0) && i + 1 < argc) {
@@ -460,6 +480,24 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
                 zap_port = parsed;
             else
                 ValkeyModule_Log(ctx, "warning", "zap: ignoring invalid port argument '%s'", arg);
+        } else if ((strcasecmp(arg, "BIND") == 0 || strcmp(arg, "--bind") == 0) && i + 1 < argc) {
+            const char *val = ValkeyModule_StringPtrLen(argv[++i], NULL);
+            struct in_addr parsed_addr;
+            if (strlen(val) >= sizeof(zap_bind) ||
+                inet_pton(AF_INET, val, &parsed_addr) != 1) {
+                ValkeyModule_Log(ctx, "warning", "zap: invalid bind argument '%s' (fail-closed)", val);
+                return VALKEYMODULE_ERR;
+            }
+            snprintf(zap_bind, sizeof(zap_bind), "%s", val);
+        } else if (strncmp(arg, "--bind=", 7) == 0) {
+            const char *val = arg + 7;
+            struct in_addr parsed_addr;
+            if (strlen(val) >= sizeof(zap_bind) ||
+                inet_pton(AF_INET, val, &parsed_addr) != 1) {
+                ValkeyModule_Log(ctx, "warning", "zap: invalid bind argument '%s' (fail-closed)", arg);
+                return VALKEYMODULE_ERR;
+            }
+            snprintf(zap_bind, sizeof(zap_bind), "%s", val);
         }
     }
 
@@ -469,7 +507,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
     }
 
-    ValkeyModule_Log(ctx, "notice", "zap: listening on port %d", zap_port);
+    ValkeyModule_Log(ctx, "notice", "zap: listening on %s:%d", zap_bind, zap_port);
     return VALKEYMODULE_OK;
 }
 

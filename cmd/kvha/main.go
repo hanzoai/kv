@@ -1,0 +1,344 @@
+// Copyright 2025-2026 Hanzo AI Inc. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+
+	"hanzo.ai/ha/kine"
+)
+
+func main() {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	cfg, err := LoadConfigFromEnv(os.Getenv, os.Environ())
+	if err != nil {
+		logger.Error("configuration error", "err", err)
+		os.Exit(1)
+	}
+
+	haTLS, err := LoadClientTLSConfig(cfg.HATLSCA, cfg.HATLSCert, cfg.HATLSKey, cfg.HATLSServer, cfg.HATLSInsecure)
+	if err != nil {
+		logger.Error("HA TLS configuration error", "err", err)
+		os.Exit(1)
+	}
+
+	logger.Info("starting hanzo-kv-ha supervisor (native Quasar HA + strict PQ ZAP)",
+		"node", cfg.NodeID,
+		"advertise", cfg.AdvertiseAddr,
+		"local_addr", cfg.LocalAddr,
+		"ha_endpoints", cfg.HAEndpoints,
+		"lease_key", cfg.LeaseKey,
+		"lease_ttl", cfg.LeaseTTL.String(),
+		"renew_interval", cfg.RenewInterval.String(),
+		"min_replicas_to_write", cfg.MinReplicasToWrite,
+		"ha_require_pq", cfg.HARequirePQ,
+		"pq_zap_listen", cfg.ZAPPQListen,
+		"zap_fence_writes", cfg.ZAPFenceWrites,
+		"managed_process", cfg.ManagedProcess,
+	)
+
+	store := kine.NewStore(kine.Config{
+		Endpoints: cfg.HAEndpoints,
+		TLSConfig: haTLS,
+		RequirePQ: cfg.HARequirePQ,
+	})
+	defer store.Close()
+
+	kvClient := NewRESPClient(cfg.LocalAddr, cfg.Username, cfg.Password)
+
+	var proc ProcessController
+	if cfg.ManagedProcess {
+		proc = newOSProcessController(cfg, kvClient, os.Args[1:], logger)
+	}
+
+	sup, err := NewSupervisor(cfg, store, kvClient, proc, SupervisorOptions{
+		PQZAPEnabled: cfg.ZAPPQListen != "",
+		Logger:       logger,
+	})
+	if err != nil {
+		logger.Error("failed to initialize supervisor", "err", err)
+		os.Exit(1)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var zapGW *PQZAPGateway
+	if cfg.ZAPPQListen != "" {
+		zapTLS, err := LoadServerTLSConfig(cfg.ZAPTLSCert, cfg.ZAPTLSKey, cfg.ZAPTLSCA)
+		if err != nil {
+			logger.Error("PQ ZAP TLS configuration error", "err", err)
+			os.Exit(1)
+		}
+		zapGW, err = NewPQZAPGateway(PQZAPConfig{
+			ListenAddr:      cfg.ZAPPQListen,
+			BackendAddr:     cfg.ZAPBackendAddr,
+			TLSConfig:       zapTLS,
+			FenceWrites:     cfg.ZAPFenceWrites,
+			WriteAuthorized: func() bool { return sup.Status().WriteAuthorized },
+			Logger:          logger,
+		})
+		if err != nil {
+			logger.Error("failed to start PQ ZAP gateway", "err", err)
+			os.Exit(1)
+		}
+		go func() {
+			if err := zapGW.Serve(ctx); err != nil {
+				logger.Error("PQ ZAP gateway exited with error", "err", err)
+			}
+		}()
+		defer func() { _ = zapGW.Close() }()
+	}
+
+	var httpSrv *http.Server
+	if cfg.HealthAddr != "" {
+		httpSrv = startHealthServer(cfg.HealthAddr, sup, logger)
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = httpSrv.Shutdown(shutCtx)
+		}()
+	}
+
+	if err := sup.Run(ctx); err != nil {
+		logger.Error("supervisor exited with error", "err", err)
+		os.Exit(1)
+	}
+}
+
+func newHealthHandler(sup *Supervisor) http.Handler {
+	mux := http.NewServeMux()
+	writeJSON := func(w http.ResponseWriter, code int, st SupervisorStatus) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(st)
+	}
+
+	mux.HandleFunc("/primary", func(w http.ResponseWriter, _ *http.Request) {
+		st := sup.Status()
+		if st.Role == RolePrimary && st.WriteAuthorized {
+			writeJSON(w, http.StatusOK, st)
+			return
+		}
+		writeJSON(w, http.StatusServiceUnavailable, st)
+	})
+	mux.HandleFunc("/replica", func(w http.ResponseWriter, _ *http.Request) {
+		st := sup.Status()
+		if st.Role == RoleReplica {
+			writeJSON(w, http.StatusOK, st)
+			return
+		}
+		writeJSON(w, http.StatusServiceUnavailable, st)
+	})
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		st := sup.Status()
+		if st.Role == RolePrimary || st.Role == RoleReplica {
+			writeJSON(w, http.StatusOK, st)
+			return
+		}
+		writeJSON(w, http.StatusServiceUnavailable, st)
+	})
+	mux.HandleFunc("/status", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, sup.Status())
+	})
+	return mux
+}
+
+func startHealthServer(addr string, sup *Supervisor, logger *slog.Logger) *http.Server {
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           newHealthHandler(sup),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		logger.Info("serving KV HA probe endpoints", "addr", addr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("KV HA probe HTTP server failed", "err", err)
+		}
+	}()
+	return srv
+}
+
+// osProcessController manages the local `kvd` daemon process.
+type osProcessController struct {
+	cfg       Config
+	kv        KVAdminClient
+	extraArgs []string
+	logger    *slog.Logger
+
+	mu   sync.Mutex
+	cmd  *exec.Cmd
+	done chan struct{}
+}
+
+func newOSProcessController(cfg Config, kv KVAdminClient, extraArgs []string, logger *slog.Logger) *osProcessController {
+	return &osProcessController{
+		cfg:       cfg,
+		kv:        kv,
+		extraArgs: append([]string(nil), extraArgs...),
+		logger:    logger,
+	}
+}
+
+func (p *osProcessController) IsRunning() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cmd == nil || p.cmd.Process == nil {
+		return false
+	}
+	select {
+	case <-p.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (p *osProcessController) Start(ctx context.Context) error {
+	p.mu.Lock()
+	if p.cmd != nil {
+		select {
+		case <-p.done:
+			p.cmd = nil
+		default:
+			p.mu.Unlock()
+			return nil
+		}
+	}
+	p.mu.Unlock()
+
+	if err := os.MkdirAll(p.cfg.DataDir, 0o700); err != nil {
+		return fmt.Errorf("create KV data dir %s: %w", p.cfg.DataDir, err)
+	}
+
+	kvBin := resolveKVBin("kvd", "kv-server", "valkey-server")
+	args := []string{
+		"--bind", "0.0.0.0",
+		"--port", strconv.Itoa(p.cfg.Port),
+		"--dir", p.cfg.DataDir,
+		"--protected-mode", "no",
+		// Start fail-closed against writes until Quasar lease is won.
+		"--min-replicas-to-write", strconv.Itoa(fencedMinReplicasToWrite),
+		"--replica-read-only", "yes",
+	}
+	if p.cfg.Password != "" {
+		args = append(args, "--requirepass", p.cfg.Password, "--masterauth", p.cfg.Password)
+	}
+	if p.cfg.ZAPModulePath != "" {
+		if _, err := os.Stat(p.cfg.ZAPModulePath); err == nil {
+			args = append(args, "--loadmodule", p.cfg.ZAPModulePath)
+		}
+	}
+	args = append(args, p.extraArgs...)
+
+	cmd := exec.Command(kvBin, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Env = os.Environ()
+	if p.cfg.ZAPPQListen != "" {
+		// Pin raw C ZAP socket strictly to loopback behind PQ ZAP gateway.
+		backendHost, backendPort := splitHostPort(p.cfg.ZAPBackendAddr, 9654)
+		if backendHost == "" {
+			backendHost = "127.0.0.1"
+		}
+		cmd.Env = append(cmd.Env,
+			"KV_ZAP_BIND="+backendHost,
+			"KV_ZAP_PORT="+strconv.Itoa(backendPort),
+		)
+	}
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start %s: %w", kvBin, err)
+	}
+
+	done := make(chan struct{})
+	p.mu.Lock()
+	p.cmd = cmd
+	p.done = done
+	p.mu.Unlock()
+
+	go func() {
+		if err := cmd.Wait(); err != nil {
+			p.logger.Warn("kvd process exited", "err", err)
+		}
+		close(done)
+	}()
+
+	return p.waitReady(ctx, done)
+}
+
+func (p *osProcessController) Stop(ctx context.Context) error {
+	p.mu.Lock()
+	cmd := p.cmd
+	done := p.done
+	p.mu.Unlock()
+
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			if cmd != nil && cmd.Process != nil {
+				_ = cmd.Process.Signal(syscall.SIGKILL)
+			}
+		case <-time.After(15 * time.Second):
+			if cmd != nil && cmd.Process != nil {
+				_ = cmd.Process.Signal(syscall.SIGKILL)
+			}
+		}
+	}
+
+	p.mu.Lock()
+	p.cmd = nil
+	p.done = nil
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *osProcessController) waitReady(ctx context.Context, done <-chan struct{}) error {
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-done:
+			return errors.New("kvd exited before becoming ready")
+		default:
+		}
+		pingCtx, cancel := context.WithTimeout(ctx, time.Second)
+		err := p.kv.Ping(pingCtx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return errors.New("timed out waiting for kvd to become ready")
+}
+
+func resolveKVBin(names ...string) string {
+	for _, name := range names {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
+	}
+	return names[0]
+}
