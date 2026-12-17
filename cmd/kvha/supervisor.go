@@ -73,6 +73,8 @@ type Config struct {
 	LeaseTTL      time.Duration
 	RenewInterval time.Duration
 	HARequirePQ   bool
+	HAPurePQ      bool
+	haPurePQSet   bool
 	HATLSCA       string
 	HATLSCert     string
 	HATLSKey      string
@@ -85,6 +87,8 @@ type Config struct {
 	ZAPTLSCert     string
 	ZAPTLSKey      string
 	ZAPTLSCA       string
+	ZAPPurePQ      bool
+	zapPurePQSet   bool
 	ZAPFenceWrites bool
 }
 
@@ -209,6 +213,26 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 			return Config{}, fmt.Errorf("%w: invalid HANZO_HA_REQUIRE_PQ %q", ErrInvalidConfig, rawReqPQ)
 		}
 		cfg.HARequirePQ = b
+	}
+	rawHAPurePQ := get("KV_HA_PURE_PQ")
+	if rawHAPurePQ == "" {
+		rawHAPurePQ = get("HANZO_HA_PURE_PQ")
+	}
+	if rawHAPurePQ != "" {
+		b, err := parseBool(rawHAPurePQ)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: invalid KV_HA_PURE_PQ %q", ErrInvalidConfig, rawHAPurePQ)
+		}
+		cfg.HAPurePQ = b
+		cfg.haPurePQSet = true
+	}
+	if rawZAPPurePQ := get("KV_ZAP_PURE_PQ"); rawZAPPurePQ != "" {
+		b, err := parseBool(rawZAPPurePQ)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: invalid KV_ZAP_PURE_PQ %q", ErrInvalidConfig, rawZAPPurePQ)
+		}
+		cfg.ZAPPurePQ = b
+		cfg.zapPurePQSet = true
 	}
 	if rawInsecure := get("HANZO_HA_TLS_INSECURE_SKIP_VERIFY"); rawInsecure != "" {
 		b, err := parseBool(rawInsecure)
