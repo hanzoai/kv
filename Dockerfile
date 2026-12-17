@@ -10,6 +10,8 @@ ARG ALPINE_VERSION=3.21
 # Stage 1: Build native Go hanzo-kv-ha supervisor (Quasar HA + strict PQ ZAP gateway)
 FROM golang:${GO_VERSION}-alpine AS kvha-builder
 ENV GOTOOLCHAIN=auto
+ENV GOPROXY=https://proxy.golang.org,direct
+RUN apk add --no-cache ca-certificates git
 WORKDIR /src/cmd/kvha
 COPY cmd/kvha/go.mod cmd/kvha/go.sum ./
 RUN go mod download
