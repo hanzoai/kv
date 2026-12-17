@@ -4,8 +4,19 @@
 # already names the binaries kv-* (src/Makefile: ENGINE_NAME=kv), so compiling it
 # produces exactly what we ship. Pulling a prebuilt image and renaming its files
 # would mean the artifact came from somewhere we do not control.
+ARG GO_VERSION=1.27
 ARG ALPINE_VERSION=3.21
 
+# Stage 1: Build native Go hanzo-kv-ha supervisor (Quasar HA + strict PQ ZAP gateway)
+FROM golang:${GO_VERSION}-alpine AS kvha-builder
+ENV GOTOOLCHAIN=auto
+WORKDIR /src/cmd/kvha
+COPY cmd/kvha/go.mod cmd/kvha/go.sum ./
+RUN go mod download
+COPY cmd/kvha/ ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/hanzo-kv-ha .
+
+# Stage 2: Build Hanzo KV C server and native ZAP module
 FROM alpine:${ALPINE_VERSION} AS build
 
 RUN apk add --no-cache \
@@ -41,18 +52,24 @@ RUN apk add --no-cache libssl3 libcrypto3 \
 COPY --from=build /usr/local/bin/ /usr/local/bin/
 COPY --from=build /usr/lib/kv/modules/zap.so /usr/lib/kv/modules/zap.so
 
+# Native Quasar HA + strict Post-Quantum ZAP supervisor (zero Redis Sentinel).
+# Default container ENTRYPOINT remains `kvd`; HA pods invoke `kvha`.
+COPY --from=kvha-builder /out/hanzo-kv-ha /usr/local/bin/hanzo-kv-ha
+COPY kvha.sh /usr/local/bin/kvha
+
 # `kv` is the interactive client, so `docker exec -it <c> kv` opens a shell.
 # `kvd` is the daemon, matching luxd / hanzod / zood — the fleet names a
 # long-running server <thing>d, and kv-server was the one that did not. The
 # original name stays as a symlink so the in-image symlinks that already point
 # at it (kv-sentinel, kv-check-aof, kv-check-rdb) keep resolving.
-RUN ln -sf /usr/local/bin/kv-cli /usr/local/bin/kv \
+RUN chmod +x /usr/local/bin/hanzo-kv-ha /usr/local/bin/kvha \
+ && ln -sf /usr/local/bin/kv-cli /usr/local/bin/kv \
  && ln -sf /usr/local/bin/kv-server /usr/local/bin/kvd
 
 USER hanzo
 WORKDIR /data
 VOLUME /data
-EXPOSE 6379 9653
+EXPOSE 6379 8008 9653
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
     CMD kv ping | grep -q PONG || exit 1
