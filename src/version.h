@@ -4,8 +4,8 @@
  * similar. */
 #define SERVER_NAME "kv"
 #define SERVER_TITLE "KV"
-#define VALKEY_VERSION "9.2.0"
-#define VALKEY_VERSION_NUM 0x00090200
+#define VALKEY_VERSION "9.2.2"
+#define VALKEY_VERSION_NUM 0x00090202
 /* The release stage is used in order to provide release status information.
  * In unstable branch the status is always "dev".
  * During release process the status will be set to rc1,rc2...rcN.
