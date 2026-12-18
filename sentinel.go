@@ -360,7 +360,7 @@ func setupFailoverConn(u *url.URL) (*FailoverOptions, error) {
 
 	switch u.Scheme {
 	case "kvs":
-		o.TLSConfig = &tls.Config{ServerName: h, MinVersion: tls.VersionTLS12}
+		o.TLSConfig = &tls.Config{ServerName: h, MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}}
 	case "kv":
 		o.TLSConfig = nil
 	default:

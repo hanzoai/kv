@@ -499,7 +499,7 @@ func setupTCPConn(u *url.URL) (*Options, error) {
 	if u.Scheme == "kvs" {
 		o.TLSConfig = &tls.Config{
 			ServerName: h,
-			MinVersion: tls.VersionTLS12,
+			MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
 		}
 	}
 
