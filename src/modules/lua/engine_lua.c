@@ -163,7 +163,13 @@ static void get_version_info(ValkeyModuleCtx *ctx,
     const char *sn = ValkeyModule_ServerInfoGetFieldC(info, "server_name");
     *server_name = lm_strcpy(sn);
 
-    const char *vv = ValkeyModule_ServerInfoGetFieldC(info, "valkey_version");
+    const char *vv = ValkeyModule_ServerInfoGetFieldC(info, "kv_version");
+    if (vv == NULL) {
+        vv = ValkeyModule_ServerInfoGetFieldC(info, "valkey_version");
+    }
+    if (vv == NULL) {
+        vv = "0.0.0";
+    }
     *valkey_version = lm_strcpy(vv);
     *valkey_version_num = parse_semver(*valkey_version);
 

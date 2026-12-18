@@ -848,7 +848,8 @@ static size_t cliLegacyCountCommands(struct commandDocs *commands, sds version) 
  * Stores the result in config.server_version.
  * When not connected, or not possible, returns NULL. */
 static sds cliGetServerVersion(void) {
-    static const char *key = "\nvalkey_version:";
+    static const char *kv_key = "\nkv_version:";
+    static const char *legacy_key = "\nvalkey_version:";
     valkeyReply *serverInfo = NULL;
     char *pos;
 
@@ -866,10 +867,15 @@ static sds cliGetServerVersion(void) {
     assert(serverInfo->type == VALKEY_REPLY_STRING || serverInfo->type == VALKEY_REPLY_VERB);
     sds info = serverInfo->str;
 
-    /* Finds the first appearance of "valkey_version" in the INFO SERVER reply. */
-    pos = strstr(info, key);
+    /* Finds the first appearance of "kv_version" (or fallback "valkey_version") in INFO SERVER. */
+    const char *matched_key = kv_key;
+    pos = strstr(info, kv_key);
+    if (!pos) {
+        matched_key = legacy_key;
+        pos = strstr(info, legacy_key);
+    }
     if (pos) {
-        pos += strlen(key);
+        pos += strlen(matched_key);
         char *end = strchr(pos, '\r');
         if (end) {
             sds version = sdsnewlen(pos, end - pos);
@@ -958,17 +964,17 @@ static void cliOutputCommandHelp(struct commandDocs *help, int group) {
 /* Print generic help. */
 static void cliOutputGenericHelp(void) {
     sds version = cliVersion();
-    printf("valkey-cli %s\n"
-           "To get help about Valkey commands type:\n"
+    printf("Hanzo KV kv-cli %s\n"
+           "To get help about Hanzo KV commands type:\n"
            "      \"help @<group>\" to get a list of commands in <group>\n"
            "      \"help <command>\" for help on <command>\n"
            "      \"help <tab>\" to get a list of possible help topics\n"
            "      \"quit\" to exit\n"
            "\n"
-           "To set valkey-cli preferences:\n"
+           "To set kv-cli preferences:\n"
            "      \":set hints\" enable online hints\n"
            "      \":set nohints\" disable online hints\n"
-           "Set your preferences in ~/.valkeyclirc\n",
+           "Set your preferences in ~/.kvclirc\n",
            version);
     sdsfree(version);
 }
@@ -2333,7 +2339,7 @@ static void cliWaitForMessagesOrStdin(void) {
             /* Ctrl-C pressed */
             config.blocking_state_aborted = 0;
             config.pubsub_mode = 0;
-            printf("Closing current connection. Ready to reconnect to Valkey server... \n");
+            printf("Closing current connection. Ready to reconnect to Hanzo KV server... \n");
             fflush(stdout);
             if (cliConnect(CC_FORCE) != VALKEY_OK) {
                 cliPrintContextError();
@@ -2869,7 +2875,7 @@ static int parseOptions(int argc, char **argv) {
             config.mptcp = 1;
         } else if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--version")) {
             sds version = cliVersion();
-            printf("valkey-cli %s\n", version);
+            printf("Hanzo KV %s\n", version);
             sdsfree(version);
             exit(0);
         } else if (!strcmp(argv[i], "-2")) {
@@ -3023,9 +3029,9 @@ static void usage(int err) {
 
 
     fprintf(target,
-            "valkey-cli %s\n"
+            "Hanzo KV %s\n"
             "\n"
-            "Usage: valkey-cli [OPTIONS] [cmd [arg [arg ...]]]\n"
+            "Usage: kv-cli [OPTIONS] [cmd [arg [arg ...]]]\n"
             "  -h <hostname>      Server hostname. Default is 127.0.0.1, you can also use the\n"
             "                     " CLI_HOST_ENV " environment variable.\n"
             "  -p <port>          Server port. Default is 6379, you can also use the\n"

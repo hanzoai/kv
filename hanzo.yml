@@ -1,4 +1,4 @@
-# hanzoai/kv — the Valkey-derived key/value server. C, built with make.
+# hanzoai/kv — Hanzo KV high-performance key/value server. C, built with make.
 #
 # Built and published as multi-arch (linux/amd64, linux/arm64) via
 # hanzoai/ci/.github/workflows/build.yml@v1 (called by .github/workflows/cicd.yml).
