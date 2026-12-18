@@ -12,18 +12,19 @@ ARG ALPINE_VERSION=3.21
 FROM golang:${GO_VERSION}-alpine AS kvha-builder
 ENV GOTOOLCHAIN=auto
 ENV GOPROXY=https://proxy.golang.org,direct
+ENV GOFLAGS=-modcacherw
 RUN apk add --no-cache ca-certificates git
 WORKDIR /src/cmd/kvha
-COPY cmd/kvha/go.mod cmd/kvha/go.sum ./
+COPY cmd/kvha/ ./
 RUN --mount=type=secret,id=gh_token \
     if [ -s /run/secrets/gh_token ]; then \
       export GIT_CONFIG_COUNT=1 \
              GIT_CONFIG_KEY_0="url.https://x-access-token:$(cat /run/secrets/gh_token)@github.com/.insteadOf" \
              GIT_CONFIG_VALUE_0="https://github.com/"; \
     fi; \
-    go mod download
-COPY cmd/kvha/ ./
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/hanzo-kv-ha .
+    go mod download && \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/hanzo-kv-ha . && \
+    rm -rf /go/pkg/mod
 
 # Stage 2: Build Hanzo KV C server and native ZAP module
 FROM alpine:${ALPINE_VERSION} AS build
@@ -41,7 +42,7 @@ COPY . .
 # `make` descends into src/, which emits kv-server, kv-cli and kv-benchmark;
 # kv-sentinel, kv-check-aof and kv-check-rdb install as symlinks to kv-server.
 # Also build and install the native ZAP module to /usr/lib/kv/modules/zap.so.
-RUN make -j"$(nproc)" BUILD_TLS=yes && make install PREFIX=/usr/local \
+RUN make -j"$(nproc)" BUILD_TLS=yes && make BUILD_TLS=yes install PREFIX=/usr/local \
  && make -C modules/zap \
  && mkdir -p /usr/lib/kv/modules \
  && install -m 0755 modules/zap/zap.so /usr/lib/kv/modules/zap.so
@@ -49,6 +50,7 @@ RUN make -j"$(nproc)" BUILD_TLS=yes && make install PREFIX=/usr/local \
 FROM alpine:${ALPINE_VERSION}
 
 LABEL maintainer="dev@hanzo.ai"
+LABEL org.opencontainers.image.title="Hanzo KV"
 LABEL org.opencontainers.image.source="https://github.com/hanzoai/kv"
 LABEL org.opencontainers.image.description="Hanzo KV - High-performance key-value store"
 LABEL org.opencontainers.image.vendor="Hanzo AI"
