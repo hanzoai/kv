@@ -5365,7 +5365,7 @@ int finishShutdown(void) {
     /* Module unloading may drain IO queues, so stop workers afterward. */
     killIOThreads();
 
-    serverLog(LL_WARNING, "%s is now ready to exit, bye bye...", server.sentinel_mode ? "Sentinel" : "Valkey");
+    serverLog(LL_WARNING, "%s is now ready to exit, bye bye...", server.sentinel_mode ? "Sentinel" : "Hanzo KV");
     return C_OK;
 
 error:
@@ -6537,8 +6537,8 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
             "# Server\r\n" FMTARGS(
                 "redis_version:%s\r\n", REDIS_VERSION,
                 "server_name:%s\r\n", SERVER_NAME,
-                "valkey_version:%s\r\n", VALKEY_VERSION,
-                "valkey_release_stage:%s\r\n", VALKEY_RELEASE_STAGE,
+                "kv_version:%s\r\n", VALKEY_VERSION,
+                "kv_release_stage:%s\r\n", VALKEY_RELEASE_STAGE,
                 "redis_git_sha1:%s\r\n", serverGitSHA1(),
                 "redis_git_dirty:%i\r\n", strtol(serverGitDirty(), NULL, 10) > 0,
                 "redis_build_id:%s\r\n", serverBuildIdString(),
@@ -7386,23 +7386,23 @@ sds getVersion(void) {
 }
 
 void usage(void) {
-    fprintf(stdout, "Usage: ./valkey-server [/path/to/valkey.conf] [options] [-]\n");
-    fprintf(stdout, "       ./valkey-server - (read config from stdin)\n");
-    fprintf(stdout, "       ./valkey-server -v or --version\n");
-    fprintf(stdout, "       ./valkey-server -h or --help\n");
-    fprintf(stdout, "       ./valkey-server --test-memory <megabytes>\n");
-    fprintf(stdout, "       ./valkey-server --check-system\n");
+    fprintf(stdout, "Usage: ./kv-server [/path/to/kv.conf] [options] [-]\n");
+    fprintf(stdout, "       ./kv-server - (read config from stdin)\n");
+    fprintf(stdout, "       ./kv-server -v or --version\n");
+    fprintf(stdout, "       ./kv-server -h or --help\n");
+    fprintf(stdout, "       ./kv-server --test-memory <megabytes>\n");
+    fprintf(stdout, "       ./kv-server --check-system\n");
     fprintf(stdout, "\n");
     fprintf(stdout, "Examples:\n");
-    fprintf(stdout, "       ./valkey-server (run the server with default conf)\n");
-    fprintf(stdout, "       echo 'maxmemory 128mb' | ./valkey-server -\n");
-    fprintf(stdout, "       ./valkey-server /etc/valkey/6379.conf\n");
-    fprintf(stdout, "       ./valkey-server --port 7777\n");
-    fprintf(stdout, "       ./valkey-server --port 7777 --replicaof 127.0.0.1 8888\n");
-    fprintf(stdout, "       ./valkey-server /etc/myvalkey.conf --loglevel verbose -\n");
-    fprintf(stdout, "       ./valkey-server /etc/myvalkey.conf --loglevel verbose\n\n");
+    fprintf(stdout, "       ./kv-server (run the server with default conf)\n");
+    fprintf(stdout, "       echo 'maxmemory 128mb' | ./kv-server -\n");
+    fprintf(stdout, "       ./kv-server /etc/kv/6379.conf\n");
+    fprintf(stdout, "       ./kv-server --port 7777\n");
+    fprintf(stdout, "       ./kv-server --port 7777 --replicaof 127.0.0.1 8888\n");
+    fprintf(stdout, "       ./kv-server /etc/mykv.conf --loglevel verbose -\n");
+    fprintf(stdout, "       ./kv-server /etc/mykv.conf --loglevel verbose\n\n");
     fprintf(stdout, "Sentinel mode:\n");
-    fprintf(stdout, "       ./valkey-server /etc/sentinel.conf --sentinel\n");
+    fprintf(stdout, "       ./kv-server /etc/sentinel.conf --sentinel\n");
     exit(0);
 }
 
@@ -8016,7 +8016,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
         /* Handle special options --help and --version */
         if (strcmp(argv[1], "-v") == 0 || strcmp(argv[1], "--version") == 0) {
             sds version = getVersion();
-            printf("Valkey server %s\n", version);
+            printf("Hanzo KV %s\n", version);
             sdsfree(version);
             exit(0);
         }
@@ -8152,7 +8152,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
                       "Failed to test the kernel for a bug that could lead to data corruption during background save. "
                       "Your system could be affected, please report this error.");
         if (!checkIgnoreWarning("ARM64-COW-BUG")) {
-            serverLog(LL_WARNING, "Valkey will now exit to prevent data corruption. "
+            serverLog(LL_WARNING, "Hanzo KV will now exit to prevent data corruption. "
                                   "Note that it is possible to suppress this warning by setting the following config: "
                                   "ignore-warnings ARM64-COW-BUG");
             exit(1);
@@ -8171,8 +8171,8 @@ __attribute__((weak)) int main(int argc, char **argv) {
         server.pid = getpid();
     }
 
-    serverLog(LL_NOTICE, "oO0OoO0OoO0Oo Valkey is starting oO0OoO0OoO0Oo");
-    serverLog(LL_NOTICE, "Valkey version=%s, bits=%d, commit=%s, modified=%d, pid=%d, just started", VALKEY_VERSION,
+    serverLog(LL_NOTICE, "oO0OoO0OoO0Oo Hanzo KV is starting oO0OoO0OoO0Oo");
+    serverLog(LL_NOTICE, "Hanzo KV version=%s, bits=%d, commit=%s, modified=%d, pid=%d, just started", VALKEY_VERSION,
               (sizeof(long) == 8) ? 64 : 32, serverGitSHA1(), strtol(serverGitDirty(), NULL, 10) > 0, (int)getpid());
 
     if (argc == 1) {

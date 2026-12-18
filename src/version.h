@@ -3,7 +3,7 @@
  * readable text like log messages and SERVER_NAME is used in INFO fields and
  * similar. */
 #define SERVER_NAME "kv"
-#define SERVER_TITLE "KV"
+#define SERVER_TITLE "Hanzo KV"
 #define VALKEY_VERSION "9.2.2"
 #define VALKEY_VERSION_NUM 0x00090202
 /* The release stage is used in order to provide release status information.

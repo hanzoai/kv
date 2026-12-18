@@ -75,7 +75,8 @@ COPY kvha.sh /usr/local/bin/kvha
 # at it (kv-sentinel, kv-check-aof, kv-check-rdb) keep resolving.
 RUN chmod +x /usr/local/bin/hanzo-kv-ha /usr/local/bin/kvha \
  && ln -sf /usr/local/bin/kv-cli /usr/local/bin/kv \
- && ln -sf /usr/local/bin/kv-server /usr/local/bin/kvd
+ && ln -sf /usr/local/bin/kv-server /usr/local/bin/kvd \
+ && ln -sf /usr/local/bin/kv-server /usr/local/bin/hanzo-kv
 
 USER hanzo
 WORKDIR /data
