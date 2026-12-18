@@ -9,7 +9,9 @@ ARG GO_VERSION=1.27
 ARG ALPINE_VERSION=3.21
 
 # Stage 1: Build native Go hanzo-kv-ha supervisor (Quasar HA + strict PQ ZAP gateway)
-FROM golang:${GO_VERSION}-alpine AS kvha-builder
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS kvha-builder
+ARG TARGETOS=linux
+ARG TARGETARCH
 ENV GOTOOLCHAIN=auto
 ENV GOPROXY=https://proxy.golang.org,direct
 ENV GOFLAGS=-modcacherw
@@ -23,7 +25,7 @@ RUN --mount=type=secret,id=gh_token \
              GIT_CONFIG_VALUE_0="https://github.com/"; \
     fi; \
     go mod download && \
-    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/hanzo-kv-ha . && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/hanzo-kv-ha . && \
     rm -rf /go/pkg/mod
 
 # Stage 2: Build Hanzo KV C server and native ZAP module
@@ -42,7 +44,7 @@ COPY . .
 # `make` descends into src/, which emits kv-server, kv-cli and kv-benchmark;
 # kv-sentinel, kv-check-aof and kv-check-rdb install as symlinks to kv-server.
 # Also build and install the native ZAP module to /usr/lib/kv/modules/zap.so.
-RUN make -j"$(nproc)" BUILD_TLS=yes && make BUILD_TLS=yes install PREFIX=/usr/local \
+RUN make -j"$(nproc)" BUILD_TLS=yes OPTIMIZATION="-O2" PREFIX=/usr/local install \
  && make -C modules/zap \
  && mkdir -p /usr/lib/kv/modules \
  && install -m 0755 modules/zap/zap.so /usr/lib/kv/modules/zap.so

@@ -10,7 +10,7 @@ images:
   - name: kv
     context: .
     dockerfile: Dockerfile
-    repo: ghcr.io/hanzoai/kv
+    repo: oci.hanzo.ai/hanzoai/kv
 
 test:
   - name: build
