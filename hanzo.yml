@@ -5,7 +5,7 @@
 #
 # The test gate proves both the C server (including deps/) and the native ZAP
 # module (modules/zap/zap.so) compile cleanly on Linux.
-version: 9.1.0
+version: 9.2.2
 images:
   - name: kv
     context: .

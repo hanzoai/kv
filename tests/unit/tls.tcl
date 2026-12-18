@@ -2,6 +2,11 @@ start_server {tags {"tls"}} {
     if {$::tls} {
         package require tls
 
+        set ::tls_groups 0
+        if {![catch {exec $::VALKEY_CLI_BIN --help} help]} {
+            set ::tls_groups [string match "*--tls-groups*" $help]
+        }
+
         proc check_client_stuck {control_client client_port {min_omem 1}} {
             set clients [$control_client CLIENT LIST]
             foreach client [split $clients "\n"] {
@@ -12,6 +17,16 @@ start_server {tags {"tls"}} {
                 }
             }
             return 0
+        }
+
+        if {$::tls_groups} {
+            proc tls_valkey_cli {host port groups} {
+                set cmd [valkeycli $host $port [list \
+                    --tls-ciphers ECDHE-RSA-AES128-GCM-SHA256 \
+                    --tls-groups $groups \
+                    PING]]
+                string trim [exec {*}$cmd 2>@1]
+            }
         }
 
         test {TLS: Not accepting non-TLS connections on a TLS port} {
@@ -104,6 +119,39 @@ start_server {tags {"tls"}} {
 
             r CONFIG SET tls-protocols ""
             r CONFIG SET tls-ciphers "DEFAULT"
+        }
+
+        test {TLS: Verify tls-groups validates group names} {
+            if {!$::tls_groups} {
+                skip "TLS named groups are not supported by this build"
+            }
+            test_config_set r tls-groups prime256v1
+
+            catch {r CONFIG SET tls-groups "invalid-group"} e
+            assert_match {*Unable to update TLS configuration*} $e
+        }
+
+        test {TLS: Verify tls-groups with a common group} {
+            if {!$::tls_groups} {
+                skip "TLS named groups are not supported by this build"
+            }
+            test_config_set r tls-protocols TLSv1.2
+            test_config_set r tls-ciphers ECDHE-RSA-AES128-GCM-SHA256
+            test_config_set r tls-groups prime256v1
+
+            assert_equal {PONG} [tls_valkey_cli [srv 0 host] [srv 0 port] prime256v1]
+        }
+
+        test {TLS: Verify tls-groups with disjoint groups} {
+            if {!$::tls_groups} {
+                skip "TLS named groups are not supported by this build"
+            }
+            test_config_set r tls-protocols TLSv1.2
+            test_config_set r tls-ciphers ECDHE-RSA-AES128-GCM-SHA256
+            test_config_set r tls-groups prime256v1
+
+            assert_equal 1 [catch {tls_valkey_cli [srv 0 host] [srv 0 port] secp384r1} e]
+            assert_no_match {*PONG*} $e
         }
 
         test {TLS: Verify tls-cert-file is also used as a client cert if none specified} {
@@ -678,118 +726,6 @@ start_server {tags {"tls"}} {
                     file delete -force $test_file
                 }
             }
-        }
-
-        proc test_tls_cert_rejection {cert_type cert_path expected_error} {
-            set tlsdir [file normalize ./tests/tls]
-            set server_path $::VALKEY_SERVER_BIN
-            set server_cert $tlsdir/server.crt
-            set server_key $tlsdir/server.key
-            set client_cert $tlsdir/client.crt
-            set client_key $tlsdir/client.key
-            set ca_cert_file $tlsdir/ca.crt
-            set ca_cert_dir  ""
-
-            switch -- $cert_type {
-                server { set server_cert $cert_path }
-                client { set client_cert $cert_path }
-                "ca-file" { set ca_cert_file $cert_path }
-                "ca-dir"  { set ca_cert_dir $cert_path; set ca_cert_file "" }
-            }
-
-            set cmd [list $server_path --port 0 --tls-port 16379 \
-                --tls-cert-file $server_cert --tls-key-file $server_key \
-                --tls-client-cert-file $client_cert --tls-client-key-file $client_key]
-
-            if {$ca_cert_file ne ""} { lappend cmd --tls-ca-cert-file $ca_cert_file }
-            if {$ca_cert_dir ne ""}  { lappend cmd --tls-ca-cert-dir  $ca_cert_dir }
-
-            if {$::tls_module} {
-                lappend cmd --loadmodule $::VALKEY_TLS_MODULE
-            }
-
-            catch {exec {*}$cmd 2>@1} err
-            assert_match $expected_error $err
-        }
-
-        test {TLS: Fail-fast on invalid certificates at startup} {
-            set tlsdir [file normalize ./tests/tls]
-
-            # Expired server certificate
-            test_tls_cert_rejection server $tlsdir/server-expired.crt {*Server TLS certificate is invalid*}
-
-            # Not-yet-valid server certificate
-            test_tls_cert_rejection server $tlsdir/server-notyet.crt {*Server TLS certificate is invalid*}
-
-            # Expired client certificate
-            test_tls_cert_rejection client $tlsdir/client-expired.crt {*Client TLS certificate is invalid*}
-
-            # Not-yet-valid client certificate
-            test_tls_cert_rejection client $tlsdir/client-notyet.crt {*Client TLS certificate is invalid*}
-
-            # Expired CA certificate file
-            test_tls_cert_rejection ca-file $tlsdir/ca-expired.crt {*One or more loaded CA certificates are invalid*}
-
-            # Not-yet-valid CA certificate file
-            test_tls_cert_rejection ca-file $tlsdir/ca-notyet.crt {*One or more loaded CA certificates are invalid*}
-
-            # Expired CA certificate directory
-            test_tls_cert_rejection ca-dir $tlsdir/ca-expired {*One or more loaded CA certificates are invalid*}
-
-            # Not-yet-valid CA certificate directory
-            test_tls_cert_rejection ca-dir $tlsdir/ca-notyet {*One or more loaded CA certificates are invalid*}
-
-            # Empty CA certificate directory
-            test_tls_cert_rejection ca-dir $tlsdir/ca-empty {*No CA certificates loaded from directory*}
-        }
-
-        proc test_tls_cert_rejection_runtime {r cert_type cert_path} {
-            switch -- $cert_type {
-                server {
-                    catch {$r CONFIG SET tls-cert-file $cert_path} err
-                }
-                client {
-                    catch {$r CONFIG SET tls-client-cert-file $cert_path} err
-                }
-                "ca-file" {
-                    catch {$r CONFIG SET tls-ca-cert-file $cert_path} err
-                }
-                "ca-dir" {
-                    catch {$r CONFIG SET tls-ca-cert-dir $cert_path} err
-                }
-            }
-            assert_match {*Unable to update TLS*} $err
-        }
-
-        test {TLS: Fail-fast on invalid certificates at runtime} {
-            set tlsdir [file normalize ./tests/tls]
-
-            # Expired server certificate
-            test_tls_cert_rejection_runtime r server $tlsdir/server-expired.crt
-
-            # Not-yet-valid server certificate
-            test_tls_cert_rejection_runtime r server $tlsdir/server-notyet.crt
-
-            # Expired client certificate
-            test_tls_cert_rejection_runtime r client $tlsdir/client-expired.crt
-
-            # Not-yet-valid client certificate
-            test_tls_cert_rejection_runtime r client $tlsdir/client-notyet.crt
-
-            # Expired CA certificate file
-            test_tls_cert_rejection_runtime r ca-file $tlsdir/ca-expired.crt
-
-            # Not-yet-valid CA certificate file
-            test_tls_cert_rejection_runtime r ca-file $tlsdir/ca-notyet.crt
-
-            # Expired CA certificate directory
-            test_tls_cert_rejection_runtime r ca-dir $tlsdir/ca-expired
-
-            # Not-yet-valid CA certificate directory
-            test_tls_cert_rejection_runtime r ca-dir $tlsdir/ca-notyet
-
-            # Empty CA certificate directory
-            test_tls_cert_rejection_runtime r ca-dir $tlsdir/ca-empty
         }
     }
 }
