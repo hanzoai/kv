@@ -25,7 +25,7 @@ func (c Config) validateFleetPQ() error {
 		return fmt.Errorf("%w: native fleet requires pure PQ on HA and ZAP", ErrInvalidConfig)
 	case c.HATLSInsecure:
 		return fmt.Errorf("%w: native fleet forbids HANZO_HA_TLS_INSECURE_SKIP_VERIFY", ErrInvalidConfig)
-	case c.HATLSServer == "" || c.HATLSCA == "" || c.HATLSCert == "" || c.HATLSKey == "":
+	case len(c.QuasarKeeperEndpoints) == 0 && (c.HATLSServer == "" || c.HATLSCA == "" || c.HATLSCert == "" || c.HATLSKey == ""):
 		return fmt.Errorf("%w: native fleet requires HANZO_HA_TLS_SERVER_NAME, HANZO_HA_TLS_CA, HANZO_HA_TLS_CERT and HANZO_HA_TLS_KEY", ErrInvalidConfig)
 	case c.ZAPPQListen == "" || c.ZAPTLSCA == "" || c.ZAPTLSCert == "" || c.ZAPTLSKey == "":
 		return fmt.Errorf("%w: native fleet requires KV_ZAP_PQ_LISTEN, KV_ZAP_TLS_CA, KV_ZAP_TLS_CERT and KV_ZAP_TLS_KEY", ErrInvalidConfig)
