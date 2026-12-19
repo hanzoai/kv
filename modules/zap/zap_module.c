@@ -23,9 +23,19 @@
 #include <stdlib.h>
 #include <stdio.h>
 
+#define ZAP_BUF_SIZE          65536
+#define ZAP_THREAD_STACK_SIZE (512 * 1024)
+
+typedef struct {
+    uint8_t recv_buf[ZAP_BUF_SIZE];
+    char    body_buf[ZAP_BUF_SIZE];
+    char    result_buf[ZAP_BUF_SIZE];
+} ZapScratch;
+
 static int zap_port = 9653;
 static char zap_bind[64] = "0.0.0.0";
 static volatile int zap_running = 0;
+static int zap_thread_started = 0;
 static pthread_t zap_thread;
 static int zap_server_fd = -1;
 
@@ -142,7 +152,8 @@ static int json_extract_string_array(const char *json, const char *key,
 /*
  * Handle a single ZAP message — route to KV commands.
  */
-static void handle_message(int client_fd, const uint8_t *data, size_t len) {
+static void handle_message(int client_fd, const uint8_t *data, size_t len,
+                           ZapScratch *scratch) {
     ZapHeader hdr;
     if (!zap_parse_header(data, len, &hdr)) {
         const char *err = "{\"error\":\"invalid ZAP message\"}";
@@ -160,22 +171,27 @@ static void handle_message(int client_fd, const uint8_t *data, size_t len) {
     if (path && path_len < sizeof(path_buf))
         memcpy(path_buf, path, path_len);
 
-    char body_buf[65536] = {0};
-    if (body && body_len < sizeof(body_buf))
+    char *body_buf = scratch->body_buf;
+    size_t body_copy_len = 0;
+    if (body && body_len < ZAP_BUF_SIZE) {
         memcpy(body_buf, body, body_len);
+        body_copy_len = body_len;
+    }
+    body_buf[body_copy_len] = '\0';
 
     const char *result = NULL;
     uint32_t status = 200;
-    char result_buf[65536];
+    char *result_buf = scratch->result_buf;
 
     ValkeyModuleCtx *ctx = ValkeyModule_GetThreadSafeContext(NULL);
+    ValkeyModule_ThreadSafeContextLock(ctx);
 
     if (strcmp(path_buf, "/get") == 0) {
         /* GET — body is JSON: {"key":"mykey"} */
         char *key_str = json_extract_string(body_buf, "key");
         if (!key_str) {
             /* Fallback: treat raw body as key for backwards compat */
-            key_str = strndup(body_buf, body_len);
+            key_str = strndup(body_buf, body_copy_len);
         }
 
         if (key_str && strlen(key_str) > 0) {
@@ -186,7 +202,7 @@ static void handle_message(int client_fd, const uint8_t *data, size_t len) {
             if (reply && ValkeyModule_CallReplyType(reply) == VALKEYMODULE_REPLY_STRING) {
                 size_t rlen;
                 const char *rval = ValkeyModule_CallReplyStringPtr(reply, &rlen);
-                snprintf(result_buf, sizeof(result_buf),
+                snprintf(result_buf, ZAP_BUF_SIZE,
                          "{\"value\":\"%.*s\"}", (int)rlen, rval);
                 result = result_buf;
             } else {
@@ -224,7 +240,7 @@ static void handle_message(int client_fd, const uint8_t *data, size_t len) {
         /* DEL — body is JSON: {"key":"mykey"} */
         char *key_str = json_extract_string(body_buf, "key");
         if (!key_str) {
-            key_str = strndup(body_buf, body_len);
+            key_str = strndup(body_buf, body_copy_len);
         }
 
         if (key_str && strlen(key_str) > 0) {
@@ -237,7 +253,7 @@ static void handle_message(int client_fd, const uint8_t *data, size_t len) {
                 deleted = ValkeyModule_CallReplyInteger(reply);
             if (reply) ValkeyModule_FreeCallReply(reply);
 
-            snprintf(result_buf, sizeof(result_buf),
+            snprintf(result_buf, ZAP_BUF_SIZE,
                      "{\"status\":\"ok\",\"deleted\":%lld}", deleted);
             result = result_buf;
         } else {
@@ -262,18 +278,18 @@ static void handle_message(int client_fd, const uint8_t *data, size_t len) {
                     if (rtype == VALKEYMODULE_REPLY_STRING) {
                         size_t rlen;
                         const char *rval = ValkeyModule_CallReplyStringPtr(reply, &rlen);
-                        snprintf(result_buf, sizeof(result_buf),
+                        snprintf(result_buf, ZAP_BUF_SIZE,
                                  "{\"result\":\"%.*s\"}", (int)rlen, rval);
                         result = result_buf;
                     } else if (rtype == VALKEYMODULE_REPLY_INTEGER) {
                         long long ival = ValkeyModule_CallReplyInteger(reply);
-                        snprintf(result_buf, sizeof(result_buf),
+                        snprintf(result_buf, ZAP_BUF_SIZE,
                                  "{\"result\":%lld}", ival);
                         result = result_buf;
                     } else if (rtype == VALKEYMODULE_REPLY_ERROR) {
                         size_t rlen;
                         const char *rval = ValkeyModule_CallReplyStringPtr(reply, &rlen);
-                        snprintf(result_buf, sizeof(result_buf),
+                        snprintf(result_buf, ZAP_BUF_SIZE,
                                  "{\"error\":\"%.*s\"}", (int)rlen, rval);
                         result = result_buf;
                         status = 400;
@@ -319,18 +335,18 @@ static void handle_message(int client_fd, const uint8_t *data, size_t len) {
                             if (rtype == VALKEYMODULE_REPLY_STRING) {
                                 size_t rlen;
                                 const char *rval = ValkeyModule_CallReplyStringPtr(reply, &rlen);
-                                snprintf(result_buf, sizeof(result_buf),
+                                snprintf(result_buf, ZAP_BUF_SIZE,
                                          "{\"result\":\"%.*s\"}", (int)rlen, rval);
                                 result = result_buf;
                             } else if (rtype == VALKEYMODULE_REPLY_INTEGER) {
                                 long long ival = ValkeyModule_CallReplyInteger(reply);
-                                snprintf(result_buf, sizeof(result_buf),
+                                snprintf(result_buf, ZAP_BUF_SIZE,
                                          "{\"result\":%lld}", ival);
                                 result = result_buf;
                             } else if (rtype == VALKEYMODULE_REPLY_ERROR) {
                                 size_t rlen;
                                 const char *rval = ValkeyModule_CallReplyStringPtr(reply, &rlen);
-                                snprintf(result_buf, sizeof(result_buf),
+                                snprintf(result_buf, ZAP_BUF_SIZE,
                                          "{\"error\":\"%.*s\"}", (int)rlen, rval);
                                 result = result_buf;
                                 status = 400;
@@ -371,6 +387,7 @@ static void handle_message(int client_fd, const uint8_t *data, size_t len) {
         status = 400;
     }
 
+    ValkeyModule_ThreadSafeContextUnlock(ctx);
     ValkeyModule_FreeThreadSafeContext(ctx);
 
     /* Send ZAP response */
@@ -385,33 +402,13 @@ static void handle_message(int client_fd, const uint8_t *data, size_t len) {
 
 /*
  * Listener thread — accepts ZAP connections.
+ * Heap-allocates ZapScratch so thread stack usage stays under 1 KiB (safe on
+ * Alpine/musl's 128 KiB default pthread stack even under -O2 inlining).
  */
 static void *zap_listener_thread(void *arg) {
     (void)arg;
-    struct sockaddr_in addr;
-
-    zap_server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (zap_server_fd < 0) return NULL;
-
-    int opt = 1;
-    setsockopt(zap_server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    if (inet_pton(AF_INET, zap_bind, &addr.sin_addr) != 1) {
-        close(zap_server_fd);
-        zap_server_fd = -1;
-        return NULL;
-    }
-    addr.sin_port = htons(zap_port);
-
-    if (bind(zap_server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        close(zap_server_fd);
-        zap_server_fd = -1;
-        return NULL;
-    }
-
-    listen(zap_server_fd, 32);
+    ZapScratch *scratch = malloc(sizeof(*scratch));
+    if (!scratch) return NULL;
 
     while (zap_running) {
         int client_fd = accept(zap_server_fd, NULL, NULL);
@@ -420,14 +417,14 @@ static void *zap_listener_thread(void *arg) {
             break;
         }
 
-        uint8_t buf[65536];
-        ssize_t n = recv(client_fd, buf, sizeof(buf), 0);
+        ssize_t n = recv(client_fd, scratch->recv_buf, ZAP_BUF_SIZE, 0);
         if (n > 0)
-            handle_message(client_fd, buf, (size_t)n);
+            handle_message(client_fd, scratch->recv_buf, (size_t)n, scratch);
 
         close(client_fd);
     }
 
+    free(scratch);
     return NULL;
 }
 
@@ -501,11 +498,57 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         }
     }
 
-    zap_running = 1;
-    if (pthread_create(&zap_thread, NULL, zap_listener_thread, NULL) != 0) {
-        ValkeyModule_Log(ctx, "warning", "zap: failed to start listener thread");
+    zap_server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (zap_server_fd < 0) {
+        ValkeyModule_Log(ctx, "warning", "zap: failed to create listener socket: %s", strerror(errno));
         return VALKEYMODULE_ERR;
     }
+
+    int opt = 1;
+    setsockopt(zap_server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    if (inet_pton(AF_INET, zap_bind, &addr.sin_addr) != 1) {
+        ValkeyModule_Log(ctx, "warning", "zap: invalid bind address '%s'", zap_bind);
+        close(zap_server_fd);
+        zap_server_fd = -1;
+        return VALKEYMODULE_ERR;
+    }
+    addr.sin_port = htons(zap_port);
+
+    if (bind(zap_server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        ValkeyModule_Log(ctx, "warning", "zap: failed to bind %s:%d: %s",
+                         zap_bind, zap_port, strerror(errno));
+        close(zap_server_fd);
+        zap_server_fd = -1;
+        return VALKEYMODULE_ERR;
+    }
+
+    if (listen(zap_server_fd, 32) < 0) {
+        ValkeyModule_Log(ctx, "warning", "zap: failed to listen on %s:%d: %s",
+                         zap_bind, zap_port, strerror(errno));
+        close(zap_server_fd);
+        zap_server_fd = -1;
+        return VALKEYMODULE_ERR;
+    }
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, ZAP_THREAD_STACK_SIZE);
+
+    zap_running = 1;
+    int rc = pthread_create(&zap_thread, &attr, zap_listener_thread, NULL);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        zap_running = 0;
+        close(zap_server_fd);
+        zap_server_fd = -1;
+        ValkeyModule_Log(ctx, "warning", "zap: failed to start listener thread: %s", strerror(rc));
+        return VALKEYMODULE_ERR;
+    }
+    zap_thread_started = 1;
 
     ValkeyModule_Log(ctx, "notice", "zap: listening on %s:%d", zap_bind, zap_port);
     return VALKEYMODULE_OK;
@@ -519,8 +562,12 @@ int ValkeyModule_OnUnload(ValkeyModuleCtx *ctx) {
     if (zap_server_fd >= 0) {
         shutdown(zap_server_fd, SHUT_RDWR);
         close(zap_server_fd);
+        zap_server_fd = -1;
     }
-    pthread_join(zap_thread, NULL);
+    if (zap_thread_started) {
+        pthread_join(zap_thread, NULL);
+        zap_thread_started = 0;
+    }
     ValkeyModule_Log(ctx, "notice", "zap: listener stopped");
     return VALKEYMODULE_OK;
 }
