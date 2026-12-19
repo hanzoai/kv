@@ -3,15 +3,20 @@
 # Load: MODULE LOAD ./zap.so [PORT 9653]
 
 CC ?= gcc
-CFLAGS = -fPIC -O2 -std=c11 -Wall -Wextra -I../../src
+CFLAGS = -fPIC -O2 -std=c11 -Wall -Wextra -Wframe-larger-than=8192 -I../../src
 LDFLAGS = -shared -lpthread
 
-.PHONY: all clean
+.PHONY: all test clean
 
 all: zap.so
 
 zap.so: zap_module.c zap_protocol.h
 	$(CC) $(CFLAGS) -o $@ zap_module.c $(LDFLAGS)
 
+test: zap_module_test.c zap_module.c zap_protocol.h
+	$(CC) $(CFLAGS) -o zap_module_test zap_module_test.c -lpthread
+	./zap_module_test
+	rm -f zap_module_test
+
 clean:
-	rm -f zap.so
+	rm -f zap.so zap_module_test
