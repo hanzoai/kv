@@ -323,7 +323,7 @@ static void cliRefreshPrompt(void) {
 
     sds prompt = sdsempty();
     if (config.ct == VALKEY_CONN_UNIX) {
-        prompt = sdscatfmt(prompt, "valkey %s", config.conn_info.hostip);
+        prompt = sdscatfmt(prompt, "kv %s", config.conn_info.hostip);
     } else {
         char addr[256];
         formatAddr(addr, sizeof(addr), config.conn_info.hostip, config.conn_info.hostport);
@@ -1672,7 +1672,7 @@ static int cliConnect(int flags) {
 
         if (context->err) {
             if (!(flags & CC_QUIET)) {
-                fprintf(stderr, "Could not connect to Valkey at ");
+                fprintf(stderr, "Could not connect to Hanzo KV at ");
                 if (config.ct != VALKEY_CONN_UNIX || (config.cluster_mode && config.cluster_reissue_command)) {
                     fprintf(stderr, "%s:%d: %s\n", config.conn_info.hostip, config.conn_info.hostport, context->errstr);
                 } else {
@@ -2640,7 +2640,7 @@ static int parseOptions(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--user") && !lastarg) {
             config.conn_info.user = sdsnew(argv[++i]);
         } else if (!strcmp(argv[i], "-u") && !lastarg) {
-            parseUri(argv[++i], "valkey-cli", &config.conn_info, &config.tls);
+            parseUri(argv[++i], "kv-cli", &config.conn_info, &config.tls);
             if (config.conn_info.hostport < 0 || config.conn_info.hostport > 65535) {
                 fprintf(stderr, "Invalid server port.\n");
                 exit(1);
@@ -3050,10 +3050,10 @@ static void usage(int err) {
             "  --askpass          Force user to input password with mask from STDIN.\n"
             "                     If this argument is used, '-a' and " CLI_AUTH_ENV "\n"
             "                     environment variable will be ignored.\n"
-            "  -u <uri>           Server URI on format valkey://user:password@host:port/dbnum\n"
+            "  -u <uri>           Server URI on format kv://user:password@host:port/dbnum\n"
             "                     User, password and dbnum are optional. For authentication\n"
             "                     without a username, use username 'default'. For TLS, use\n"
-            "                     the scheme 'valkeys'.\n"
+            "                     the scheme 'kvs'.\n"
             "  -r <repeat>        Execute specified command N times.\n"
             "  -i <interval>      When -r is used, waits <interval> seconds per command.\n"
             "                     It is possible to specify sub-second times like -i 0.1.\n"
@@ -3145,19 +3145,19 @@ static void usage(int err) {
             "  Use --cluster help to list all available cluster manager commands.\n"
             "\n"
             "Examples:\n"
-            "  valkey-cli -u valkey://default:PASSWORD@localhost:6379/0\n"
-            "  cat /etc/passwd | valkey-cli -x set mypasswd\n"
-            "  valkey-cli -D \"\" --raw dump key > key.dump && valkey-cli -X dump_tag restore key2 0 dump_tag replace < key.dump\n"
-            "  valkey-cli -r 100 lpush mylist x\n"
-            "  valkey-cli -r 100 -i 1 info | grep used_memory_human:\n"
-            "  valkey-cli --quoted-input set '\"null-\\x00-separated\"' value\n"
-            "  valkey-cli --eval myscript.lua key1 key2 , arg1 arg2 arg3\n"
-            "  valkey-cli --scan --pattern '*:12345*'\n"
-            "  valkey-cli --scan --pattern '*:12345*' --count 100\n"
+            "  kv-cli -u kv://default:PASSWORD@localhost:6379/0\n"
+            "  cat /etc/passwd | kv-cli -x set mypasswd\n"
+            "  kv-cli -D \"\" --raw dump key > key.dump && kv-cli -X dump_tag restore key2 0 dump_tag replace < key.dump\n"
+            "  kv-cli -r 100 lpush mylist x\n"
+            "  kv-cli -r 100 -i 1 info | grep used_memory_human:\n"
+            "  kv-cli --quoted-input set '\"null-\\x00-separated\"' value\n"
+            "  kv-cli --eval myscript.lua key1 key2 , arg1 arg2 arg3\n"
+            "  kv-cli --scan --pattern '*:12345*'\n"
+            "  kv-cli --scan --pattern '*:12345*' --count 100\n"
             "\n"
             "  (Note: when using --eval the comma separates KEYS[] from ARGV[] items)\n"
             "\n"
-            "When no command is given, valkey-cli starts in interactive mode.\n"
+            "When no command is given, kv-cli starts in interactive mode.\n"
             "Type \"help\" in interactive mode for information on available commands\n"
             "and settings.\n"
             "\n");
@@ -3256,17 +3256,17 @@ void cliSetPreferences(char **argv, int argc, int interactive) {
         else if (!strcasecmp(argv[1], "nohints"))
             pref.hints = 0;
         else {
-            printf("%sunknown valkey-cli preference '%s'\n", interactive ? "" : ".valkeyclirc: ", argv[1]);
+            printf("%sunknown kv-cli preference '%s'\n", interactive ? "" : ".valkeyclirc: ", argv[1]);
         }
     } else if (!strcasecmp(argv[0], ":get") && argc >= 2) {
         if (!strcasecmp(argv[1], "pubsub")) {
             printf("%d\n", config.pubsub_mode);
         } else {
-            printf("%sunknown valkey-cli get option '%s'\n", interactive ? "" : ".valkeyclirc: ", argv[1]);
+            printf("%sunknown kv-cli get option '%s'\n", interactive ? "" : ".valkeyclirc: ", argv[1]);
         }
         fflush(stdout);
     } else {
-        printf("%sunknown valkey-cli internal command '%s'\n", interactive ? "" : ".valkeyclirc: ", argv[0]);
+        printf("%sunknown kv-cli internal command '%s'\n", interactive ? "" : ".valkeyclirc: ", argv[0]);
     }
 }
 
@@ -3425,7 +3425,7 @@ static void repl(void) {
             repeat = strtol(argv[0], &endptr, 10);
             if (argc > 1 && *endptr == '\0') {
                 if (errno == ERANGE || errno == EINVAL || repeat <= 0) {
-                    fputs("Invalid valkey-cli repeat command option value.\n", stdout);
+                    fputs("Invalid kv-cli repeat command option value.\n", stdout);
                     sdsfreesplitres(argv, argc);
                     linenoiseFree(line);
                     continue;
@@ -4099,7 +4099,7 @@ static int clusterManagerNodeConnect(clusterManagerNode *node) {
         }
     }
     if (node->context->err) {
-        fprintf(stderr, "Could not connect to Valkey at ");
+        fprintf(stderr, "Could not connect to Hanzo KV at ");
         fprintf(stderr, "%s:%d: %s\n", node->ip, node->port, node->context->errstr);
         valkeyFree(node->context);
         node->context = NULL;
@@ -6285,7 +6285,7 @@ static int clusterManagerFixSlotsCoverage(char *all_slots) {
 
     if (cluster_manager.unreachable_primaries > 0 && !force_fix) {
         clusterManagerLogWarn(
-            "*** Fixing slots coverage with %d unreachable primaries is dangerous: valkey-cli will assume that slots "
+            "*** Fixing slots coverage with %d unreachable primaries is dangerous: kv-cli will assume that slots "
             "about primaries that are not reachable are not covered, and will try to reassign them to the reachable "
             "nodes. This can cause data loss and is rarely what you want to do. If you really want to proceed use the "
             "--cluster-fix-with-unreachable-primaries option.\n",
@@ -6481,7 +6481,7 @@ static int clusterManagerFixOpenSlot(int slot) {
 
     if (cluster_manager.unreachable_primaries > 0 && !force_fix) {
         clusterManagerLogWarn(
-            "*** Fixing open slots with %d unreachable primaries is dangerous: valkey-cli will assume that slots about "
+            "*** Fixing open slots with %d unreachable primaries is dangerous: kv-cli will assume that slots about "
             "primaries that are not reachable are not covered, and will try to reassign them to the reachable nodes. "
             "This can cause data loss and is rarely what you want to do. If you really want to proceed use the "
             "--cluster-fix-with-unreachable-primaries option.\n",
@@ -6785,7 +6785,7 @@ static int clusterManagerFixOpenSlot(int slot) {
         } else {
         unhandled_case:
             success = 0;
-            clusterManagerLogErr("[ERR] Sorry, valkey-cli can't fix this slot "
+            clusterManagerLogErr("[ERR] Sorry, kv-cli can't fix this slot "
                                  "yet (work in progress). Slot is set as "
                                  "migrating in %s, as importing in %s, "
                                  "owner is %s:%d\n",
@@ -7235,7 +7235,7 @@ static int clusterManagerCommandCreate(int argc, char **argv) {
         clusterManagerLogInfo("Requested to create a cluster with %d primaries and "
                               "%d replicas per primary.\n",
                               primaries_count, replicas);
-        if (!confirmWithYes("Valkey cluster requires at least 3 primary nodes for "
+        if (!confirmWithYes("Hanzo KV cluster requires at least 3 primary nodes for "
                             "automatic failover. Are you sure?",
                             ignore_force))
             return 0;
@@ -7549,7 +7549,7 @@ static int clusterManagerCommandAddNode(int argc, char **argv) {
         reply = CLUSTER_MANAGER_COMMAND(refnode, "FUNCTION DUMP");
         if (!clusterManagerCheckValkeyReply(refnode, reply, &err)) {
             clusterManagerLogInfo(">>> Failed retrieving Functions from the cluster, "
-                                  "skip this step as Valkey version do not support function command (error = '%s')\n",
+                                  "skip this step as Hanzo KV version do not support function command (error = '%s')\n",
                                   err ? err : "NULL reply");
             if (err) zfree(err);
         } else {

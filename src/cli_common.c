@@ -323,9 +323,11 @@ void parseUri(const char *uri, const char *tool_name, cliConnInfo *connInfo, int
     UNUSED(tls_flag);
 #endif
 
+    const char *kvScheme = "kv://";
+    const char *kvTlsscheme = "kvs://";
     const char *scheme = "valkey://";
     const char *tlsscheme = "valkeys://";
-    /* We need to support redis:// and rediss:// too for compatibility. */
+    /* Support valkey://, valkeys://, redis://, and rediss:// for client compatibility. */
     const char *redisScheme = "redis://";
     const char *redisTlsscheme = "rediss://";
     const char *curr = uri;
@@ -333,7 +335,8 @@ void parseUri(const char *uri, const char *tool_name, cliConnInfo *connInfo, int
     const char *userinfo, *username, *port, *host, *path;
 
     /* URI must start with a valid scheme. */
-    if (!strncasecmp(tlsscheme, curr, strlen(tlsscheme)) ||
+    if (!strncasecmp(kvTlsscheme, curr, strlen(kvTlsscheme)) ||
+        !strncasecmp(tlsscheme, curr, strlen(tlsscheme)) ||
         !strncasecmp(redisTlsscheme, curr, strlen(redisTlsscheme))) {
 #ifdef USE_OPENSSL
         *tls_flag = 1;
@@ -346,7 +349,9 @@ void parseUri(const char *uri, const char *tool_name, cliConnInfo *connInfo, int
         free(copy);
         exit(1);
 #endif
-    } else if (!strncasecmp(scheme, curr, strlen(scheme)) || !strncasecmp(redisScheme, curr, strlen(redisScheme))) {
+    } else if (!strncasecmp(kvScheme, curr, strlen(kvScheme)) ||
+               !strncasecmp(scheme, curr, strlen(scheme)) ||
+               !strncasecmp(redisScheme, curr, strlen(redisScheme))) {
         const char *del = strstr(curr, "://");
         curr += (del - curr) + 3;
     } else {
