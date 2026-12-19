@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"hanzo.ai/ha/kine"
+	"hanzo.ai/ha/lease"
 )
 
 func main() {
@@ -32,31 +33,49 @@ func main() {
 		os.Exit(1)
 	}
 
-	kineCfg, err := BuildKineConfig(cfg)
-	if err != nil {
-		logger.Error("HA TLS configuration error", "err", err)
-		os.Exit(1)
+	var (
+		store     lease.Store
+		haReqPQ   bool
+		haPurePQ  bool
+		haBackend string
+	)
+	if len(cfg.QuasarKeeperEndpoints) > 0 {
+		qkStore := NewQuasarKeeperStore(cfg.QuasarKeeperEndpoints, cfg.LeaseTTL)
+		defer qkStore.Close()
+		store = qkStore
+		haBackend = "quasarkeeper"
+	} else {
+		kineCfg, err := BuildKineConfig(cfg)
+		if err != nil {
+			logger.Error("HA TLS configuration error", "err", err)
+			os.Exit(1)
+		}
+		kineStore := kine.NewStore(kineCfg)
+		defer kineStore.Close()
+		store = kineStore
+		haReqPQ = kineCfg.RequirePQ
+		haPurePQ = kineCfg.PurePQ
+		haBackend = "kine"
 	}
 
 	logger.Info("starting hanzo-kv-ha supervisor (native Quasar HA + strict PQ ZAP)",
 		"node", cfg.NodeID,
 		"advertise", cfg.AdvertiseAddr,
 		"local_addr", cfg.LocalAddr,
+		"ha_backend", haBackend,
 		"ha_endpoints", cfg.HAEndpoints,
+		"quasarkeeper_endpoints", cfg.QuasarKeeperEndpoints,
 		"lease_key", cfg.LeaseKey,
 		"lease_ttl", cfg.LeaseTTL.String(),
 		"renew_interval", cfg.RenewInterval.String(),
 		"min_replicas_to_write", cfg.MinReplicasToWrite,
-		"ha_require_pq", kineCfg.RequirePQ,
-		"ha_pure_pq", kineCfg.PurePQ,
+		"ha_require_pq", haReqPQ,
+		"ha_pure_pq", haPurePQ,
 		"pq_zap_listen", cfg.ZAPPQListen,
 		"zap_pure_pq", cfg.ZAPPurePQ,
 		"zap_fence_writes", cfg.ZAPFenceWrites,
 		"managed_process", cfg.ManagedProcess,
 	)
-
-	store := kine.NewStore(kineCfg)
-	defer store.Close()
 
 	kvClient := NewRESPClient(cfg.LocalAddr, cfg.Username, cfg.Password)
 

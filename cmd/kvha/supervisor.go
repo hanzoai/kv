@@ -70,8 +70,9 @@ type Config struct {
 	ManagedProcess     bool
 	ZAPModulePath      string
 
-	HAEndpoints   []string
-	LeaseKey      string
+	HAEndpoints           []string
+	QuasarKeeperEndpoints []string
+	LeaseKey              string
 	LeaseTTL      time.Duration
 	RenewInterval time.Duration
 	HARequirePQ   bool
@@ -154,8 +155,9 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		ManagedProcess:     true,
 		ZAPModulePath:      defaultIfEmpty(get("KV_ZAP_MODULE_PATH"), defaultKVZAPModulePath),
 
-		HAEndpoints:   splitCSV(defaultIfEmpty(get("HANZO_HA_ENDPOINTS"), defaultHAEndpoints)),
-		LeaseKey:      defaultIfEmpty(get("HANZO_HA_LEASE_KEY"), CanonicalKVLeaseKey()),
+		HAEndpoints:           splitCSV(defaultIfEmpty(get("HANZO_HA_ENDPOINTS"), defaultHAEndpoints)),
+		QuasarKeeperEndpoints: splitCSV(defaultIfEmpty(get("HANZO_QUASAR_KEEPER_ENDPOINTS"), get("QUASAR_KEEPER_ENDPOINTS"))),
+		LeaseKey:              defaultIfEmpty(get("HANZO_HA_LEASE_KEY"), CanonicalKVLeaseKey()),
 		LeaseTTL:      defaultHALeaseTTL,
 		RenewInterval: defaultHARenewInterval,
 		HATLSCA:       get("HANZO_HA_TLS_CA"),
@@ -299,8 +301,8 @@ func (c Config) Validate() error {
 	if c.MinReplicasToWrite < 0 {
 		return fmt.Errorf("%w: KV_MIN_REPLICAS_TO_WRITE must be >= 0", ErrInvalidConfig)
 	}
-	if len(c.HAEndpoints) == 0 {
-		return fmt.Errorf("%w: HANZO_HA_ENDPOINTS must not be empty", ErrInvalidConfig)
+	if len(c.HAEndpoints) == 0 && len(c.QuasarKeeperEndpoints) == 0 {
+		return fmt.Errorf("%w: HANZO_HA_ENDPOINTS or HANZO_QUASAR_KEEPER_ENDPOINTS must not be empty", ErrInvalidConfig)
 	}
 	if strings.TrimSpace(c.LeaseKey) == "" {
 		return fmt.Errorf("%w: HANZO_HA_LEASE_KEY must not be empty", ErrInvalidConfig)
