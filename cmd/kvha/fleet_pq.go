@@ -10,38 +10,35 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
-	"net"
 	"net/netip"
-	"strconv"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
-func (c Config) validateFleetPQ() error {
-	if !c.fleetPQ {
-		return nil
+func tlsBundleExists(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
 	}
-	switch {
-	case !c.HARequirePQ || !c.HAPurePQ || !c.haPurePQSet || !c.ZAPPurePQ || !c.zapPurePQSet:
-		return fmt.Errorf("%w: native fleet requires pure PQ on HA and ZAP", ErrInvalidConfig)
-	case c.HATLSInsecure:
-		return fmt.Errorf("%w: native fleet forbids HANZO_HA_TLS_INSECURE_SKIP_VERIFY", ErrInvalidConfig)
-	case len(c.QuasarKeeperEndpoints) == 0 && (c.HATLSServer == "" || c.HATLSCA == "" || c.HATLSCert == "" || c.HATLSKey == ""):
-		return fmt.Errorf("%w: native fleet requires HANZO_HA_TLS_SERVER_NAME, HANZO_HA_TLS_CA, HANZO_HA_TLS_CERT and HANZO_HA_TLS_KEY", ErrInvalidConfig)
-	case c.ZAPPQListen == "" || c.ZAPTLSCA == "" || c.ZAPTLSCert == "" || c.ZAPTLSKey == "":
-		return fmt.Errorf("%w: native fleet requires KV_ZAP_PQ_LISTEN, KV_ZAP_TLS_CA, KV_ZAP_TLS_CERT and KV_ZAP_TLS_KEY", ErrInvalidConfig)
-	}
-	for _, ep := range c.HAEndpoints {
-		// Explicit insecure schemes can override client TLS in the etcd resolver.
-		host, port, err := net.SplitHostPort(strings.TrimPrefix(ep, "https://"))
-		p, e := strconv.ParseUint(port, 10, 16)
-		if err != nil || e != nil || p == 0 || host == "" || strings.ContainsAny(host, "/@?#") {
-			return fmt.Errorf("%w: native HA endpoints require host:port or HTTPS", ErrInvalidConfig)
+	for _, name := range []string{"tls.crt", "tls.key", "ca.crt"} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil || info.IsDir() {
+			return false
 		}
 	}
-	// The gateway terminates TLS. Keep the plaintext hop inside this host.
-	addr, err := netip.ParseAddrPort(c.ZAPBackendAddr)
-	if err != nil || !addr.Addr().IsLoopback() || addr.Port() == 0 {
-		return fmt.Errorf("%w: native ZAP backend must be a loopback IP and port", ErrInvalidConfig)
+	return true
+}
+
+func (c Config) validateFleetPQ() error {
+	if c.HATLSInsecure {
+		return fmt.Errorf("%w: Pure-PQ mTLS 1.3 forbids insecure TLS verification skip", ErrInvalidConfig)
+	}
+	if c.ZAPPQListen != "" {
+		// The gateway terminates TLS. Keep the plaintext hop inside this host.
+		addr, err := netip.ParseAddrPort(c.ZAPBackendAddr)
+		if err != nil || !addr.Addr().IsLoopback() || addr.Port() == 0 {
+			return fmt.Errorf("%w: native ZAP backend must be a loopback IP and port", ErrInvalidConfig)
+		}
 	}
 	return nil
 }
