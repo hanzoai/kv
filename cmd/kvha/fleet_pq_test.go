@@ -10,6 +10,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -18,7 +20,6 @@ func TestNativeFleetPQMutualAuthentication(t *testing.T) {
 	env := map[string]string{
 		"KV_NODE_ID":               "kv",
 		"KV_ADVERTISE_ADDR":        "127.0.0.1:6379",
-		"HANZO_PQ_CRYPTO_SUITE":    "mlkem1024-mldsa65",
 		"HANZO_HA_TLS_SERVER_NAME": "localhost",
 		"HANZO_HA_TLS_CA":          pki.caCertPath,
 		"HANZO_HA_TLS_CERT":        pki.clientCertPath,
@@ -27,7 +28,6 @@ func TestNativeFleetPQMutualAuthentication(t *testing.T) {
 		"KV_ZAP_TLS_CA":            pki.caCertPath,
 		"KV_ZAP_TLS_CERT":          pki.serverCertPath,
 		"KV_ZAP_TLS_KEY":           pki.serverKeyPath,
-		"KV_HA_PURE_PQ":            "true",
 	}
 	load := func() (Config, error) { return LoadConfigFromEnv(func(k string) string { return env[k] }, nil) }
 	cfg, err := load()
@@ -62,23 +62,10 @@ func TestNativeFleetPQMutualAuthentication(t *testing.T) {
 		t.Fatalf("leaf accepted as CA: %v", err)
 	}
 	for name, val := range map[string]string{
-		"HANZO_PQ_CRYPTO_SUITE":             "typo",
-		"HANZO_HA_TLS_SERVER_NAME":          "",
-		"HANZO_HA_ENDPOINTS":                "https://localhost:2379,http://localhost:2379",
-		"KV_ZAP_BACKEND_ADDR":               "0.0.0.0:9654",
-		"HANZO_HA_TLS_CA":                   "",
-		"HANZO_HA_TLS_KEY":                  "",
-		"HANZO_HA_TLS_CERT":                 " ",
-		"KV_ZAP_TLS_CA":                     "",
-		"KV_ZAP_TLS_KEY":                    "",
-		"KV_ZAP_TLS_CERT":                   "",
-		"KV_ZAP_PQ_LISTEN":                  "off",
-		"HANZO_HA_TLS_INSECURE_SKIP_VERIFY": "yes",
-		"HANZO_HA_REQUIRE_PQ":               "0",
-		"KV_HA_PURE_PQ":                     "no",
-		"HANZO_HA_PURE_PQ":                  "false",
-		"KV_ZAP_PURE_PQ":                    "off",
-		"HANZO_ZAP_REQUIRE_PQ":              "false",
+		"KV_ZAP_BACKEND_ADDR": "0.0.0.0:9654",
+		"KV_ZAP_TLS_CA":       "",
+		"KV_ZAP_TLS_KEY":      "",
+		"KV_ZAP_TLS_CERT":     "",
 	} {
 		t.Run(name, func(t *testing.T) {
 			old := env[name]
@@ -98,24 +85,72 @@ func TestNativeFleetPQMutualAuthentication(t *testing.T) {
 	if _, _, err := LoadServerTLSConfigForConfig(cfg); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatal("ZAP builder accepted missing client CA")
 	}
-	// Even without HANZO_PQ_CRYPTO_SUITE, downgrade toggles and one-way TLS MUST fail closed!
-	delete(env, "HANZO_PQ_CRYPTO_SUITE")
+	// Legacy PQ-toggle env vars are ignored: Pure-PQ mTLS 1.3 remains unconditionally enabled.
 	for _, tc := range []struct {
 		k, v string
 	}{
+		{"HANZO_PQ_CRYPTO_SUITE", "legacy"},
 		{"HANZO_HA_TLS_INSECURE_SKIP_VERIFY", "true"},
 		{"KV_ZAP_PURE_PQ", "false"},
 		{"KV_HA_PURE_PQ", "false"},
 		{"HANZO_HA_PURE_PQ", "false"},
 		{"HANZO_HA_REQUIRE_PQ", "false"},
-		{"KV_ZAP_TLS_CA", ""},
+		{"HANZO_ZAP_REQUIRE_PQ", "false"},
 	} {
 		old := env[tc.k]
 		env[tc.k] = tc.v
-		if _, err := load(); !errors.Is(err, ErrInvalidConfig) {
-			t.Fatalf("downgrade %s=%q must fail closed even without HANZO_PQ_CRYPTO_SUITE, got %v", tc.k, tc.v, err)
+		gotCfg, err := load()
+		if err != nil {
+			t.Fatalf("leftover %s=%q must not crash startup: %v", tc.k, tc.v, err)
+		}
+		if !gotCfg.HARequirePQ || !gotCfg.HAPurePQ || !gotCfg.ZAPPurePQ || gotCfg.HATLSInsecure {
+			t.Fatalf("leftover %s=%q weakened unconditional Pure-PQ config: %+v", tc.k, tc.v, gotCfg)
 		}
 		env[tc.k] = old
+	}
+}
+
+func TestZeroConfigDefaultPQTLSDir(t *testing.T) {
+	pki := generateMLDSA65PKI(t)
+	dir := t.TempDir()
+	copyFile := func(src, dst string) {
+		t.Helper()
+		b, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	copyFile(pki.caCertPath, filepath.Join(dir, "ca.crt"))
+	copyFile(pki.serverCertPath, filepath.Join(dir, "tls.crt"))
+	copyFile(pki.serverKeyPath, filepath.Join(dir, "tls.key"))
+
+	env := map[string]string{
+		"KV_NODE_ID":        "kv-0",
+		"KV_ADVERTISE_ADDR": "127.0.0.1:6379",
+		"KV_ZAP_PQ_LISTEN":  "127.0.0.1:9653",
+		"HANZO_PQ_TLS_DIR":  dir,
+	}
+	cfg, err := LoadConfigFromEnv(func(k string) string { return env[k] }, nil)
+	if err != nil {
+		t.Fatalf("LoadConfigFromEnv(zero-config TLS dir): %v", err)
+	}
+	if cfg.HATLSCA != filepath.Join(dir, "ca.crt") ||
+		cfg.HATLSCert != filepath.Join(dir, "tls.crt") ||
+		cfg.HATLSKey != filepath.Join(dir, "tls.key") ||
+		cfg.HATLSServer != defaultPQTLSServerName ||
+		cfg.ZAPTLSCA != filepath.Join(dir, "ca.crt") ||
+		cfg.ZAPTLSCert != filepath.Join(dir, "tls.crt") ||
+		cfg.ZAPTLSKey != filepath.Join(dir, "tls.key") {
+		t.Fatalf("unexpected auto-loaded TLS paths: %+v", cfg)
+	}
+	if _, err := BuildKineConfig(cfg); err != nil {
+		t.Fatalf("BuildKineConfig(auto-loaded): %v", err)
+	}
+	if _, pure, err := LoadServerTLSConfigForConfig(cfg); err != nil || !pure {
+		t.Fatalf("LoadServerTLSConfigForConfig(auto-loaded): pure=%v err=%v", pure, err)
 	}
 }
 

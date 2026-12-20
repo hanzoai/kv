@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +34,8 @@ const (
 	defaultHALeaseTTL        = 15 * time.Second
 	defaultHARenewInterval   = 5 * time.Second
 	defaultHAHealthAddr      = ":8008"
+	defaultPQTLSPath         = "/etc/hanzo/pq-zap-tls"
+	defaultPQTLSServerName   = "hanzo-pq-zap.internal"
 	fencedMinReplicasToWrite = 999
 )
 
@@ -56,8 +59,6 @@ const (
 
 // Config holds the KV HA and native fleet settings loaded from the environment.
 type Config struct {
-	fleetPQ bool
-
 	NodeID             string
 	AdvertiseAddr      string
 	LocalAddr          string
@@ -77,7 +78,6 @@ type Config struct {
 	RenewInterval         time.Duration
 	HARequirePQ           bool
 	HAPurePQ              bool
-	haPurePQSet           bool
 	HATLSCA               string
 	HATLSCert             string
 	HATLSKey              string
@@ -91,7 +91,6 @@ type Config struct {
 	ZAPTLSKey      string
 	ZAPTLSCA       string
 	ZAPPurePQ      bool
-	zapPurePQSet   bool
 	ZAPFenceWrites bool
 }
 
@@ -162,7 +161,6 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		RenewInterval:         defaultHARenewInterval,
 		HARequirePQ:           true,
 		HAPurePQ:              true,
-		haPurePQSet:           true,
 		HATLSCA:               get("HANZO_HA_TLS_CA"),
 		HATLSCert:             get("HANZO_HA_TLS_CERT"),
 		HATLSKey:              get("HANZO_HA_TLS_KEY"),
@@ -175,7 +173,26 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		ZAPTLSKey:      get("KV_ZAP_TLS_KEY"),
 		ZAPTLSCA:       get("KV_ZAP_TLS_CA"),
 		ZAPPurePQ:      true,
-		zapPurePQSet:   true,
+	}
+
+	// Canonical zero-config PQ-TLS bundle auto-load from /etc/hanzo/pq-zap-tls
+	// (overridable via HANZO_PQ_TLS_DIR or explicit per-file env vars).
+	explicitTLSDir := get("HANZO_PQ_TLS_DIR")
+	tlsDir := defaultIfEmpty(explicitTLSDir, defaultPQTLSPath)
+	if explicitTLSDir != "" || tlsBundleExists(tlsDir) {
+		if cfg.HATLSCA == "" && cfg.HATLSCert == "" && cfg.HATLSKey == "" {
+			cfg.HATLSCA = filepath.Join(tlsDir, "ca.crt")
+			cfg.HATLSCert = filepath.Join(tlsDir, "tls.crt")
+			cfg.HATLSKey = filepath.Join(tlsDir, "tls.key")
+			if cfg.HATLSServer == "" {
+				cfg.HATLSServer = defaultPQTLSServerName
+			}
+		}
+		if cfg.ZAPTLSCA == "" && cfg.ZAPTLSCert == "" && cfg.ZAPTLSKey == "" {
+			cfg.ZAPTLSCA = filepath.Join(tlsDir, "ca.crt")
+			cfg.ZAPTLSCert = filepath.Join(tlsDir, "tls.crt")
+			cfg.ZAPTLSKey = filepath.Join(tlsDir, "tls.key")
+		}
 	}
 
 	if rawPort := get("KV_PORT"); rawPort != "" {
@@ -216,21 +233,6 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		}
 		cfg.RenewInterval = d
 	}
-	// Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA-65) is unconditional default.
-	// Any legacy downgrade toggle set to a falsy/invalid value fails closed.
-	for _, name := range []string{"HANZO_HA_REQUIRE_PQ", "HANZO_HA_PURE_PQ", "KV_HA_PURE_PQ", "KV_ZAP_PURE_PQ", "HANZO_ZAP_REQUIRE_PQ"} {
-		if raw := get(name); raw != "" {
-			if enabled, err := parseBool(raw); err != nil || !enabled {
-				return Config{}, fmt.Errorf("%w: %s=%q cannot disable unconditional Pure-PQ mTLS 1.3", ErrInvalidConfig, name, raw)
-			}
-		}
-	}
-	if rawInsecure := get("HANZO_HA_TLS_INSECURE_SKIP_VERIFY"); rawInsecure != "" {
-		b, err := parseBool(rawInsecure)
-		if err != nil || b {
-			return Config{}, fmt.Errorf("%w: HANZO_HA_TLS_INSECURE_SKIP_VERIFY=%q is forbidden under unconditional Pure-PQ mTLS 1.3", ErrInvalidConfig, rawInsecure)
-		}
-	}
 	if rawFence := get("KV_ZAP_FENCE_WRITES"); rawFence != "" {
 		b, err := parseBool(rawFence)
 		if err != nil {
@@ -244,15 +246,6 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 	}
 	if strings.EqualFold(cfg.ZAPPQListen, "off") || strings.EqualFold(cfg.ZAPPQListen, "none") {
 		cfg.ZAPPQListen = ""
-	}
-
-	// The native fleet suite requires mutual authentication on both TLS legs.
-	switch get("HANZO_PQ_CRYPTO_SUITE") {
-	case "":
-	case "mlkem1024-mldsa65":
-		cfg.fleetPQ = true
-	default:
-		return Config{}, fmt.Errorf("%w: unsupported HANZO_PQ_CRYPTO_SUITE", ErrInvalidConfig)
 	}
 
 	if err := cfg.Validate(); err != nil {
