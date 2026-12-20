@@ -98,7 +98,7 @@ func main() {
 
 	var zapGW *PQZAPGateway
 	if cfg.ZAPPQListen != "" {
-		zapTLS, zapPurePQ, err := LoadServerTLSConfigForConfig(cfg)
+		zapTLS, _, err := LoadServerTLSConfigForConfig(cfg)
 		if err != nil {
 			logger.Error("PQ ZAP TLS configuration error", "err", err)
 			os.Exit(1)
@@ -107,7 +107,6 @@ func main() {
 			ListenAddr:      cfg.ZAPPQListen,
 			BackendAddr:     cfg.ZAPBackendAddr,
 			TLSConfig:       zapTLS,
-			PurePQ:          zapPurePQ,
 			FenceWrites:     cfg.ZAPFenceWrites,
 			WriteAuthorized: func() bool { return sup.Status().WriteAuthorized },
 			Logger:          logger,

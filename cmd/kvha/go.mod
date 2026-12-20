@@ -4,7 +4,7 @@ go 1.27.1
 
 require (
 	hanzo.ai/ha v1.1.4
-	zap-proto.io/go v1.9.7
+	zap-proto.io/go v1.9.10
 )
 
 require (

@@ -98,15 +98,24 @@ func TestNativeFleetPQMutualAuthentication(t *testing.T) {
 	if _, _, err := LoadServerTLSConfigForConfig(cfg); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatal("ZAP builder accepted missing client CA")
 	}
+	// Even without HANZO_PQ_CRYPTO_SUITE, downgrade toggles and one-way TLS MUST fail closed!
 	delete(env, "HANZO_PQ_CRYPTO_SUITE")
-	delete(env, "KV_ZAP_TLS_CA")
-	delete(env, "HANZO_HA_TLS_CERT")
-	delete(env, "HANZO_HA_TLS_KEY")
-	env["HANZO_HA_TLS_INSECURE_SKIP_VERIFY"] = "true"
-	env["KV_ZAP_PURE_PQ"] = "false"
-	standalone, err := load()
-	if err != nil || standalone.ZAPPurePQ || !standalone.HATLSInsecure {
-		t.Fatalf("standalone mode changed: %v", err)
+	for _, tc := range []struct {
+		k, v string
+	}{
+		{"HANZO_HA_TLS_INSECURE_SKIP_VERIFY", "true"},
+		{"KV_ZAP_PURE_PQ", "false"},
+		{"KV_HA_PURE_PQ", "false"},
+		{"HANZO_HA_PURE_PQ", "false"},
+		{"HANZO_HA_REQUIRE_PQ", "false"},
+		{"KV_ZAP_TLS_CA", ""},
+	} {
+		old := env[tc.k]
+		env[tc.k] = tc.v
+		if _, err := load(); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("downgrade %s=%q must fail closed even without HANZO_PQ_CRYPTO_SUITE, got %v", tc.k, tc.v, err)
+		}
+		env[tc.k] = old
 	}
 }
 

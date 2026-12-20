@@ -160,6 +160,9 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		LeaseKey:              defaultIfEmpty(get("HANZO_HA_LEASE_KEY"), CanonicalKVLeaseKey()),
 		LeaseTTL:              defaultHALeaseTTL,
 		RenewInterval:         defaultHARenewInterval,
+		HARequirePQ:           true,
+		HAPurePQ:              true,
+		haPurePQSet:           true,
 		HATLSCA:               get("HANZO_HA_TLS_CA"),
 		HATLSCert:             get("HANZO_HA_TLS_CERT"),
 		HATLSKey:              get("HANZO_HA_TLS_KEY"),
@@ -171,6 +174,8 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		ZAPTLSCert:     get("KV_ZAP_TLS_CERT"),
 		ZAPTLSKey:      get("KV_ZAP_TLS_KEY"),
 		ZAPTLSCA:       get("KV_ZAP_TLS_CA"),
+		ZAPPurePQ:      true,
+		zapPurePQSet:   true,
 	}
 
 	if rawPort := get("KV_PORT"); rawPort != "" {
@@ -211,39 +216,20 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		}
 		cfg.RenewInterval = d
 	}
-	if rawReqPQ := get("HANZO_HA_REQUIRE_PQ"); rawReqPQ != "" {
-		b, err := parseBool(rawReqPQ)
-		if err != nil {
-			return Config{}, fmt.Errorf("%w: invalid HANZO_HA_REQUIRE_PQ %q", ErrInvalidConfig, rawReqPQ)
+	// Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA-65) is unconditional default.
+	// Any legacy downgrade toggle set to a falsy/invalid value fails closed.
+	for _, name := range []string{"HANZO_HA_REQUIRE_PQ", "HANZO_HA_PURE_PQ", "KV_HA_PURE_PQ", "KV_ZAP_PURE_PQ", "HANZO_ZAP_REQUIRE_PQ"} {
+		if raw := get(name); raw != "" {
+			if enabled, err := parseBool(raw); err != nil || !enabled {
+				return Config{}, fmt.Errorf("%w: %s=%q cannot disable unconditional Pure-PQ mTLS 1.3", ErrInvalidConfig, name, raw)
+			}
 		}
-		cfg.HARequirePQ = b
-	}
-	rawHAPurePQ := get("KV_HA_PURE_PQ")
-	if rawHAPurePQ == "" {
-		rawHAPurePQ = get("HANZO_HA_PURE_PQ")
-	}
-	if rawHAPurePQ != "" {
-		b, err := parseBool(rawHAPurePQ)
-		if err != nil {
-			return Config{}, fmt.Errorf("%w: invalid KV_HA_PURE_PQ %q", ErrInvalidConfig, rawHAPurePQ)
-		}
-		cfg.HAPurePQ = b
-		cfg.haPurePQSet = true
-	}
-	if rawZAPPurePQ := get("KV_ZAP_PURE_PQ"); rawZAPPurePQ != "" {
-		b, err := parseBool(rawZAPPurePQ)
-		if err != nil {
-			return Config{}, fmt.Errorf("%w: invalid KV_ZAP_PURE_PQ %q", ErrInvalidConfig, rawZAPPurePQ)
-		}
-		cfg.ZAPPurePQ = b
-		cfg.zapPurePQSet = true
 	}
 	if rawInsecure := get("HANZO_HA_TLS_INSECURE_SKIP_VERIFY"); rawInsecure != "" {
 		b, err := parseBool(rawInsecure)
-		if err != nil {
-			return Config{}, fmt.Errorf("%w: invalid HANZO_HA_TLS_INSECURE_SKIP_VERIFY %q", ErrInvalidConfig, rawInsecure)
+		if err != nil || b {
+			return Config{}, fmt.Errorf("%w: HANZO_HA_TLS_INSECURE_SKIP_VERIFY=%q is forbidden under unconditional Pure-PQ mTLS 1.3", ErrInvalidConfig, rawInsecure)
 		}
-		cfg.HATLSInsecure = b
 	}
 	if rawFence := get("KV_ZAP_FENCE_WRITES"); rawFence != "" {
 		b, err := parseBool(rawFence)
@@ -264,16 +250,7 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 	switch get("HANZO_PQ_CRYPTO_SUITE") {
 	case "":
 	case "mlkem1024-mldsa65":
-		for _, name := range []string{"HANZO_HA_REQUIRE_PQ", "HANZO_HA_PURE_PQ", "KV_HA_PURE_PQ", "KV_ZAP_PURE_PQ", "HANZO_ZAP_REQUIRE_PQ"} {
-			if raw := get(name); raw != "" {
-				if enabled, err := parseBool(raw); err != nil || !enabled {
-					return Config{}, fmt.Errorf("%w: %s conflicts with native fleet suite", ErrInvalidConfig, name)
-				}
-			}
-		}
 		cfg.fleetPQ = true
-		cfg.HARequirePQ, cfg.HAPurePQ, cfg.haPurePQSet = true, true, true
-		cfg.ZAPPurePQ, cfg.zapPurePQSet = true, true
 	default:
 		return Config{}, fmt.Errorf("%w: unsupported HANZO_PQ_CRYPTO_SUITE", ErrInvalidConfig)
 	}
@@ -315,8 +292,8 @@ func (c Config) Validate() error {
 			ErrInvalidConfig, c.RenewInterval, c.LeaseTTL)
 	}
 	if c.ZAPPQListen != "" {
-		if c.ZAPTLSCert == "" || c.ZAPTLSKey == "" {
-			return fmt.Errorf("%w: KV_ZAP_TLS_CERT and KV_ZAP_TLS_KEY are required when KV_ZAP_PQ_LISTEN is enabled", ErrInvalidConfig)
+		if c.ZAPTLSCert == "" || c.ZAPTLSKey == "" || c.ZAPTLSCA == "" {
+			return fmt.Errorf("%w: KV_ZAP_TLS_CERT, KV_ZAP_TLS_KEY, and KV_ZAP_TLS_CA are required when KV_ZAP_PQ_LISTEN is enabled (one-way TLS forbidden)", ErrInvalidConfig)
 		}
 		if strings.TrimSpace(c.ZAPBackendAddr) == "" {
 			return fmt.Errorf("%w: KV_ZAP_BACKEND_ADDR is required when KV_ZAP_PQ_LISTEN is enabled", ErrInvalidConfig)
