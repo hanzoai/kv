@@ -73,16 +73,16 @@ type Config struct {
 	HAEndpoints           []string
 	QuasarKeeperEndpoints []string
 	LeaseKey              string
-	LeaseTTL      time.Duration
-	RenewInterval time.Duration
-	HARequirePQ   bool
-	HAPurePQ      bool
-	haPurePQSet   bool
-	HATLSCA       string
-	HATLSCert     string
-	HATLSKey      string
-	HATLSServer   string
-	HATLSInsecure bool
+	LeaseTTL              time.Duration
+	RenewInterval         time.Duration
+	HARequirePQ           bool
+	HAPurePQ              bool
+	haPurePQSet           bool
+	HATLSCA               string
+	HATLSCert             string
+	HATLSKey              string
+	HATLSServer           string
+	HATLSInsecure         bool
 
 	HealthAddr     string
 	ZAPPQListen    string
@@ -158,12 +158,12 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		HAEndpoints:           splitCSV(defaultIfEmpty(get("HANZO_HA_ENDPOINTS"), defaultHAEndpoints)),
 		QuasarKeeperEndpoints: splitCSV(defaultIfEmpty(get("HANZO_QUASAR_KEEPER_ENDPOINTS"), get("QUASAR_KEEPER_ENDPOINTS"))),
 		LeaseKey:              defaultIfEmpty(get("HANZO_HA_LEASE_KEY"), CanonicalKVLeaseKey()),
-		LeaseTTL:      defaultHALeaseTTL,
-		RenewInterval: defaultHARenewInterval,
-		HATLSCA:       get("HANZO_HA_TLS_CA"),
-		HATLSCert:     get("HANZO_HA_TLS_CERT"),
-		HATLSKey:      get("HANZO_HA_TLS_KEY"),
-		HATLSServer:   get("HANZO_HA_TLS_SERVER_NAME"),
+		LeaseTTL:              defaultHALeaseTTL,
+		RenewInterval:         defaultHARenewInterval,
+		HATLSCA:               get("HANZO_HA_TLS_CA"),
+		HATLSCert:             get("HANZO_HA_TLS_CERT"),
+		HATLSKey:              get("HANZO_HA_TLS_KEY"),
+		HATLSServer:           get("HANZO_HA_TLS_SERVER_NAME"),
 
 		HealthAddr:     healthAddr,
 		ZAPPQListen:    get("KV_ZAP_PQ_LISTEN"),

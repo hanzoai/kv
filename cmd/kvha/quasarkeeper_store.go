@@ -51,11 +51,11 @@ type QuasarKeeperStore struct {
 	sessionTimeout time.Duration
 	dialTimeout    time.Duration
 
-	mu        sync.Mutex
-	conn      net.Conn
-	nextXID   int32
-	epIdx     int
-	closed    bool
+	mu      sync.Mutex
+	conn    net.Conn
+	nextXID int32
+	epIdx   int
+	closed  bool
 }
 
 var _ lease.Store = (*QuasarKeeperStore)(nil)
