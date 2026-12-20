@@ -38,10 +38,10 @@ var _ = Describe("error", func() {
 			nil:                      false,
 			context.Canceled:         false,
 			context.DeadlineExceeded: false,
-			kv.ErrPoolTimeout:     true,
+			kv.ErrPoolTimeout:        true,
 			// Use typed errors instead of plain errors.New()
 			proto.ParseErrorReply([]byte("-ERR max number of clients reached")):                      true,
-			proto.ParseErrorReply([]byte("-LOADING KV is loading the dataset in memory")):         true,
+			proto.ParseErrorReply([]byte("-LOADING KV is loading the dataset in memory")):            true,
 			proto.ParseErrorReply([]byte("-READONLY You can't write against a read only replica")):   true,
 			proto.ParseErrorReply([]byte("-CLUSTERDOWN The cluster is down")):                        true,
 			proto.ParseErrorReply([]byte("-TRYAGAIN Command cannot be processed, please try again")): true,

@@ -47,7 +47,7 @@ type EnvDatabasesConfig map[string]EnvDatabaseConfig
 // EnvConfig represents environment configuration for test scenarios
 type EnvConfig struct {
 	KVEndpointsConfigPath string
-	FaultInjectorURL         string
+	FaultInjectorURL      string
 }
 
 // KVConnectionConfig represents KV connection parameters
@@ -77,7 +77,7 @@ func GetEnvConfig() (*EnvConfig, error) {
 
 	return &EnvConfig{
 		KVEndpointsConfigPath: kvConfigPath,
-		FaultInjectorURL:         faultInjectorURL,
+		FaultInjectorURL:      faultInjectorURL,
 	}, nil
 }
 

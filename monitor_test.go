@@ -72,7 +72,7 @@ func TestMonitorCommand(t *testing.T) {
 		}
 	}()
 
-	ress := make(chan string, 10)                               // Buffer to prevent blocking
+	ress := make(chan string, 10)                      // Buffer to prevent blocking
 	client1 := kv.NewClient(&kv.Options{Addr: kvPort}) // Adjust the Addr field as necessary
 	mn := client1.Monitor(ctx, ress)
 	mn.Start()

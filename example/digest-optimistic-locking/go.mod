@@ -1,6 +1,6 @@
 module github.com/hanzokv/go/example/digest-optimistic-locking
 
-go 1.26
+go 1.27.1
 
 replace github.com/hanzokv/go/v9 => ../..
 

@@ -1,8 +1,6 @@
 module github.com/hanzokv/go/example/otel
 
-go 1.26
-
-toolchain go1.24.1
+go 1.27.1
 
 replace github.com/hanzokv/go/v9 => ../..
 
@@ -12,7 +10,7 @@ replace github.com/hanzokv/go/extra/kvcmd/v9 => ../../extra/kvcmd
 
 require (
 	github.com/hanzokv/go/extra/kvotel/v9 v9.18.0-beta.2
-	github.com/hanzokv/go/v9 v9.18.0-beta.2
+	github.com/hanzokv/go/v9 v9.21.1
 	github.com/uptrace/uptrace-go v1.21.0
 	go.opentelemetry.io/otel v1.22.0
 )
@@ -25,7 +23,7 @@ require (
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/golang/protobuf v1.5.3 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.19.0 // indirect
-	github.com/hanzokv/go/extra/kvcmd/v9 v9.18.0-beta.2 // indirect
+	github.com/hanzokv/go/extra/kvcmd/v9 v9.21.1 // indirect
 	go.opentelemetry.io/contrib/instrumentation/runtime v0.46.1 // indirect
 	go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc v0.44.0 // indirect
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace v1.21.0 // indirect

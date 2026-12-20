@@ -34,12 +34,12 @@ type CommandRunner struct {
 func NewCommandRunner(client kv.UniversalClient) (*CommandRunner, func()) {
 	stopCh := make(chan struct{})
 	return &CommandRunner{
-			client: client,
-			stopCh: stopCh,
-			errors: make([]error, 0),
-		}, func() {
-			stopCh <- struct{}{}
-		}
+		client: client,
+		stopCh: stopCh,
+		errors: make([]error, 0),
+	}, func() {
+		stopCh <- struct{}{}
+	}
 }
 
 func (cr *CommandRunner) Stop() {

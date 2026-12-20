@@ -10,8 +10,8 @@ import "testing"
 //
 //	hash = XXH3_64bits(o->ptr, sdslen(o->ptr));  // No seed parameter!
 const (
-	goldenTestValue   = "myvalue"
-	goldenKVDigest = uint64(0x5a32b091fa5dafe7) // 6499451353266237415
+	goldenTestValue = "myvalue"
+	goldenKVDigest  = uint64(0x5a32b091fa5dafe7) // 6499451353266237415
 )
 
 func TestDigestString_KVCompatibility(t *testing.T) {
@@ -93,4 +93,3 @@ func BenchmarkDigestBytes(b *testing.B) {
 		})
 	}
 }
-

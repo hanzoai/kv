@@ -1,12 +1,12 @@
 module github.com/hanzokv/go/extra/kvprometheus/v9
 
-go 1.26
+go 1.27.1
 
 replace github.com/hanzokv/go/v9 => ../..
 
 require (
-	github.com/prometheus/client_golang v1.14.0
 	github.com/hanzokv/go/v9 v9.21.1
+	github.com/prometheus/client_golang v1.14.0
 )
 
 require (
