@@ -33,7 +33,7 @@ typedef struct {
 } ZapScratch;
 
 static int zap_port = 9653;
-static char zap_bind[64] = "0.0.0.0";
+static char zap_bind[64] = "127.0.0.1";
 static volatile int zap_running = 0;
 static int zap_thread_started = 0;
 static pthread_t zap_thread;
@@ -436,7 +436,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
 
     zap_port = 9653;
-    snprintf(zap_bind, sizeof(zap_bind), "0.0.0.0");
+    snprintf(zap_bind, sizeof(zap_bind), "127.0.0.1");
 
     /* Check KV_ZAP_BIND environment variable (e.g. 127.0.0.1 behind PQ ZAP gateway).
      * Fail closed if explicitly configured to an invalid IPv4 address. */
