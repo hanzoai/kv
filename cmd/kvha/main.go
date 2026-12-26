@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -81,6 +82,16 @@ func main() {
 	)
 
 	kvClient := NewRESPClient(cfg.LocalAddr, cfg.Username, cfg.Password)
+	if strings.HasPrefix(strings.TrimSpace(cfg.LocalAddr), "tls://") ||
+		strings.HasPrefix(strings.TrimSpace(cfg.LocalAddr), "rediss://") ||
+		(cfg.Port == 0 && cfg.TLSPort > 0) {
+		kvTLS, err := LoadClientTLSConfig(cfg.TLSCA, cfg.TLSCert, cfg.TLSKey, cfg.TLSServerName, false)
+		if err != nil {
+			logger.Error("KV local TLS configuration error", "err", err)
+			os.Exit(1)
+		}
+		kvClient.TLSConfig = kvTLS
+	}
 
 	var proc ProcessController
 	if cfg.ManagedProcess {
@@ -248,24 +259,10 @@ func (p *osProcessController) Start(ctx context.Context) error {
 	}
 
 	kvBin := resolveKVBin("kvd", "kv-server", "valkey-server")
-	args := []string{
-		"--bind", "0.0.0.0",
-		"--port", strconv.Itoa(p.cfg.Port),
-		"--dir", p.cfg.DataDir,
-		"--protected-mode", "no",
-		// Start fail-closed against writes until Quasar lease is won.
-		"--min-replicas-to-write", strconv.Itoa(fencedMinReplicasToWrite),
-		"--replica-read-only", "yes",
-	}
-	if p.cfg.Password != "" {
-		args = append(args, "--requirepass", p.cfg.Password, "--masterauth", p.cfg.Password)
-	}
-	if p.cfg.ZAPModulePath != "" {
-		if _, err := os.Stat(p.cfg.ZAPModulePath); err == nil {
-			args = append(args, "--loadmodule", p.cfg.ZAPModulePath)
-		}
-	}
-	args = append(args, p.extraArgs...)
+	args := buildKVArgs(p.cfg, p.extraArgs, func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	})
 
 	cmd := exec.Command(kvBin, args...)
 	cmd.Stdout = os.Stdout
@@ -352,6 +349,52 @@ func (p *osProcessController) waitReady(ctx context.Context, done <-chan struct{
 		time.Sleep(200 * time.Millisecond)
 	}
 	return errors.New("timed out waiting for kvd to become ready")
+}
+
+func buildKVArgs(cfg Config, extraArgs []string, fileExists func(string) bool) []string {
+	args := []string{
+		"--bind", "0.0.0.0",
+		"--port", strconv.Itoa(cfg.Port),
+		"--dir", cfg.DataDir,
+		"--protected-mode", "no",
+		// Start fail-closed against writes until Quasar lease is won.
+		"--min-replicas-to-write", strconv.Itoa(fencedMinReplicasToWrite),
+		"--replica-read-only", "yes",
+	}
+	if cfg.TLSPort > 0 {
+		args = append(args,
+			"--tls-port", strconv.Itoa(cfg.TLSPort),
+			"--tls-cert-file", cfg.TLSCert,
+			"--tls-key-file", cfg.TLSKey,
+			"--tls-ca-cert-file", cfg.TLSCA,
+			"--tls-protocols", "TLSv1.3",
+			"--tls-groups", cfg.TLSGroups,
+			"--tls-auth-clients", cfg.TLSAuthClients,
+		)
+	}
+	if cfg.TLSReplication {
+		args = append(args, "--tls-replication", "yes")
+	}
+	if host, advPort := splitHostPort(cfg.AdvertiseAddr, cfg.Port); host != "" {
+		args = append(args, "--replica-announce-ip", host)
+		if advPort > 0 {
+			args = append(args, "--replica-announce-port", strconv.Itoa(advPort))
+		}
+	}
+	if cfg.ACLFile != "" {
+		args = append(args, "--aclfile", cfg.ACLFile)
+	}
+	if cfg.IncludeFile != "" {
+		args = append(args, "--include", cfg.IncludeFile)
+	}
+	if cfg.Password != "" {
+		args = append(args, "--requirepass", cfg.Password, "--masterauth", cfg.Password)
+	}
+	if cfg.ZAPModulePath != "" && (fileExists == nil || fileExists(cfg.ZAPModulePath)) {
+		args = append(args, "--loadmodule", cfg.ZAPModulePath)
+	}
+	args = append(args, extraArgs...)
+	return args
 }
 
 func resolveKVBin(names ...string) string {

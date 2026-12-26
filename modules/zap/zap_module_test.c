@@ -343,13 +343,72 @@ int main(void) {
     assert(ValkeyModule_OnLoad(fake_ctx, argv, 4) == VALKEYMODULE_OK);
     zap_roundtrip(port2, "/set", "{\"key\":\"k2\",\"value\":\"v2\"}", 200, "\"status\":\"ok\"");
     zap_roundtrip(port2, "/get", "{\"key\":\"k2\"}", 200, "\"value\":\"v2\"");
+
+    /* Test 3: Persistent keepalive connection with canonical 4-byte BE length-prefixed
+     * framing, byte-by-byte fragmented delivery, and JSON escaping of quotes/backslashes/newlines. */
+    {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        assert(fd >= 0);
+        struct sockaddr_in ka;
+        memset(&ka, 0, sizeof(ka));
+        ka.sin_family = AF_INET;
+        ka.sin_port = htons((uint16_t)port2);
+        assert(inet_pton(AF_INET, "127.0.0.1", &ka.sin_addr) == 1);
+        assert(connect(fd, (struct sockaddr *)&ka, sizeof(ka)) == 0);
+
+        /* Request 1 on keepalive: framed /set with escaped value, sent 1 byte at a time */
+        uint32_t req1_len = 0;
+        uint8_t *req1 = build_zap_request("/set", "{\"key\":\"esc\",\"value\":\"a\\\"b\\\\c\\nd\"}", &req1_len);
+        uint8_t lp1[4];
+        zap_write_u32be(lp1, req1_len);
+        for (size_t i = 0; i < 4; i++) assert(send(fd, lp1 + i, 1, 0) == 1);
+        for (uint32_t i = 0; i < req1_len; i++) assert(send(fd, req1 + i, 1, 0) == 1);
+        free(req1);
+
+        uint8_t rlp[4];
+        assert(read_exact(fd, rlp, 4, false) == 1);
+        uint32_t rlen = zap_read_u32be(rlp);
+        assert(rlen > ZAP_HEADER_SIZE && rlen < 4096);
+        uint8_t rbuf[4096];
+        assert(read_exact(fd, rbuf, rlen, false) == 1);
+        ZapHeader rhdr;
+        assert(zap_parse_header(rbuf, rlen, &rhdr));
+        assert(zap_read_u32(rbuf + rhdr.root_offset + ZAP_RESP_STATUS) == 200);
+
+        /* Request 2 on SAME connection: framed /get verifying escaped JSON roundtrip */
+        uint32_t req2_len = 0;
+        uint8_t *req2 = build_zap_request("/get", "{\"key\":\"esc\"}", &req2_len);
+        uint8_t lp2[4];
+        zap_write_u32be(lp2, req2_len);
+        assert(write_all(fd, lp2, 4) == 0);
+        assert(write_all(fd, req2, req2_len) == 0);
+        free(req2);
+
+        assert(read_exact(fd, rlp, 4, false) == 1);
+        rlen = zap_read_u32be(rlp);
+        assert(rlen > ZAP_HEADER_SIZE && rlen < 4096);
+        assert(read_exact(fd, rbuf, rlen, false) == 1);
+        assert(zap_parse_header(rbuf, rlen, &rhdr));
+        assert(zap_read_u32(rbuf + rhdr.root_offset + ZAP_RESP_STATUS) == 200);
+        uint32_t rbody_len = 0;
+        const char *rbody = zap_read_text(rbuf, rlen, rhdr.root_offset, ZAP_RESP_BODY, &rbody_len);
+        assert(rbody != NULL && rbody_len > 0);
+        char out[512];
+        size_t copy = rbody_len < sizeof(out) - 1 ? rbody_len : sizeof(out) - 1;
+        memcpy(out, rbody, copy);
+        out[copy] = '\0';
+        assert(strcmp(out, "{\"value\":\"a\\\"b\\\\c\\nd\"}") == 0);
+
+        close(fd);
+    }
+
     assert(ValkeyModule_OnUnload(fake_ctx) == VALKEYMODULE_OK);
 
     assert(mock_unlocked_calls == 0);
-    assert(mock_gil_locks == 7);
-    assert(mock_gil_unlocks == 7);
+    assert(mock_gil_locks == 9);
+    assert(mock_gil_unlocks == 9);
     assert(mock_gil_held == 0);
 
-    printf("PASS: zap_module_test (128 KiB musl stack + GIL locking + OnLoad/OnUnload)\n");
+    printf("PASS: zap_module_test (128 KiB musl stack + keepalive + BE framing + JSON escaping + GIL locking)\n");
     return 0;
 }

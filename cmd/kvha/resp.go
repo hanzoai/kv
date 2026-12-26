@@ -8,6 +8,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -41,10 +42,11 @@ type KVAdminClient interface {
 // (PING, ROLE, REPLICAOF, CONFIG SET, and 1-arg / 2-arg AUTH) with zero external
 // Redis client dependencies.
 type RESPClient struct {
-	Addr     string
-	Username string
-	Password string
-	Timeout  time.Duration
+	Addr      string
+	Username  string
+	Password  string
+	Timeout   time.Duration
+	TLSConfig *tls.Config
 }
 
 // NewRESPClient constructs a lightweight RESP2 client for local `kvd`.
@@ -134,7 +136,7 @@ func (c *RESPClient) Do(ctx context.Context, args ...string) (respValue, error) 
 	if len(args) == 0 {
 		return respValue{}, errors.New("kvha/resp: empty command")
 	}
-	network, address := parseDialTarget(c.Addr)
+	network, address, useTLS := parseDialTarget(c.Addr)
 	if address == "" {
 		return respValue{}, errors.New("kvha/resp: empty KV address")
 	}
@@ -149,7 +151,19 @@ func (c *RESPClient) Do(ctx context.Context, args ...string) (respValue, error) 
 	}
 
 	dialer := net.Dialer{Timeout: timeout, Deadline: deadline}
-	conn, err := dialer.DialContext(ctx, network, address)
+	var (
+		conn net.Conn
+		err  error
+	)
+	if useTLS || c.TLSConfig != nil {
+		if c.TLSConfig == nil {
+			return respValue{}, errors.New("kvha/resp: TLSConfig is required for tls:// KV address")
+		}
+		tlsDialer := tls.Dialer{NetDialer: &dialer, Config: c.TLSConfig}
+		conn, err = tlsDialer.DialContext(ctx, network, address)
+	} else {
+		conn, err = dialer.DialContext(ctx, network, address)
+	}
 	if err != nil {
 		return respValue{}, fmt.Errorf("kvha/resp: dial %s: %w", address, err)
 	}
@@ -290,13 +304,19 @@ func readRESPLine(r *bufio.Reader) (string, error) {
 	return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"), nil
 }
 
-func parseDialTarget(addr string) (string, string) {
+func parseDialTarget(addr string) (network, address string, useTLS bool) {
 	addr = strings.TrimSpace(addr)
+	if strings.HasPrefix(addr, "tls://") {
+		return "tcp", strings.TrimPrefix(addr, "tls://"), true
+	}
+	if strings.HasPrefix(addr, "rediss://") {
+		return "tcp", strings.TrimPrefix(addr, "rediss://"), true
+	}
 	if strings.HasPrefix(addr, "unix://") {
-		return "unix", strings.TrimPrefix(addr, "unix://")
+		return "unix", strings.TrimPrefix(addr, "unix://"), false
 	}
 	if strings.HasPrefix(addr, "/") {
-		return "unix", addr
+		return "unix", addr, false
 	}
-	return "tcp", addr
+	return "tcp", addr, false
 }

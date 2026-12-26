@@ -17,7 +17,13 @@ set -eu
 
 export KV_DATA_DIR="${KV_DATA_DIR:-/data}"
 export KV_PORT="${KV_PORT:-6379}"
-export KV_LOCAL_ADDR="${KV_LOCAL_ADDR:-127.0.0.1:${KV_PORT}}"
+if [ -z "${KV_LOCAL_ADDR:-}" ]; then
+    if [ "${KV_PORT}" = "0" ] && [ -n "${KV_TLS_PORT:-}" ] && [ "${KV_TLS_PORT}" != "0" ]; then
+        export KV_LOCAL_ADDR="tls://127.0.0.1:${KV_TLS_PORT}"
+    else
+        export KV_LOCAL_ADDR="127.0.0.1:${KV_PORT}"
+    fi
+fi
 export KV_MIN_REPLICAS_TO_WRITE="${KV_MIN_REPLICAS_TO_WRITE:-1}"
 export HANZO_HA_ENDPOINTS="${HANZO_HA_ENDPOINTS:-127.0.0.1:9182}"
 export HANZO_HA_LEASE_KEY="${HANZO_HA_LEASE_KEY:-/hanzo/ha/kv/master}"

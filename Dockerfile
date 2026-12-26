@@ -6,7 +6,9 @@
 # produces exactly what we ship. Pulling a prebuilt image and renaming its files
 # would mean the artifact came from somewhere we do not control.
 ARG GO_VERSION=1.27
-ARG ALPINE_VERSION=3.21
+# Alpine 3.22+ ships OpenSSL 3.5+ with native FIPS 203 ML-KEM-1024 and FIPS 204 ML-DSA-65
+# required for Pure-PQ TLS 1.3 client connections and replica-to-primary replication.
+ARG ALPINE_VERSION=3.22
 
 # Stage 1: Build native Go hanzo-kv-ha supervisor (Quasar HA + strict PQ ZAP gateway)
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS kvha-builder

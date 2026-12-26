@@ -36,6 +36,8 @@ const (
 	defaultHAHealthAddr      = ":8008"
 	defaultPQTLSPath         = "/etc/hanzo/pq-zap-tls"
 	defaultPQTLSServerName   = "hanzo-pq-zap.internal"
+	defaultKVTLSGroups       = "MLKEM1024"
+	defaultKVTLSAuthClients  = "yes"
 	fencedMinReplicasToWrite = 999
 )
 
@@ -70,6 +72,19 @@ type Config struct {
 	MinReplicasToWrite int
 	ManagedProcess     bool
 	ZAPModulePath      string
+	ACLFile            string
+	IncludeFile        string
+
+	// Native Pure-PQ TLS 1.3 listener & replica-to-primary replication on `kvd`
+	// (OpenSSL 3.5+ MLKEM1024 + FIPS 204 ML-DSA-65).
+	TLSPort        int
+	TLSReplication bool
+	TLSCert        string
+	TLSKey         string
+	TLSCA          string
+	TLSGroups      string
+	TLSAuthClients string
+	TLSServerName  string
 
 	HAEndpoints           []string
 	QuasarKeeperEndpoints []string
@@ -153,6 +168,15 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		MinReplicasToWrite: defaultKVMinReplicas,
 		ManagedProcess:     true,
 		ZAPModulePath:      defaultIfEmpty(get("KV_ZAP_MODULE_PATH"), defaultKVZAPModulePath),
+		ACLFile:            get("KV_ACL_FILE"),
+		IncludeFile:        get("KV_INCLUDE"),
+
+		TLSCert:        get("KV_TLS_CERT"),
+		TLSKey:         get("KV_TLS_KEY"),
+		TLSCA:          get("KV_TLS_CA"),
+		TLSGroups:      defaultIfEmpty(get("KV_TLS_GROUPS"), defaultKVTLSGroups),
+		TLSAuthClients: defaultIfEmpty(get("KV_TLS_AUTH_CLIENTS"), defaultKVTLSAuthClients),
+		TLSServerName:  defaultIfEmpty(get("KV_TLS_SERVER_NAME"), defaultPQTLSServerName),
 
 		HAEndpoints:           splitCSV(defaultIfEmpty(get("HANZO_HA_ENDPOINTS"), defaultHAEndpoints)),
 		QuasarKeeperEndpoints: splitCSV(defaultIfEmpty(get("HANZO_QUASAR_KEEPER_ENDPOINTS"), get("QUASAR_KEEPER_ENDPOINTS"))),
@@ -175,6 +199,21 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		ZAPPurePQ:      true,
 	}
 
+	if rawTLSPort := get("KV_TLS_PORT"); rawTLSPort != "" {
+		p, err := strconv.Atoi(rawTLSPort)
+		if err != nil || p < 0 || p > 65535 {
+			return Config{}, fmt.Errorf("%w: invalid KV_TLS_PORT %q", ErrInvalidConfig, rawTLSPort)
+		}
+		cfg.TLSPort = p
+	}
+	if rawTLSRepl := get("KV_TLS_REPLICATION"); rawTLSRepl != "" {
+		b, err := parseBool(rawTLSRepl)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: invalid KV_TLS_REPLICATION %q", ErrInvalidConfig, rawTLSRepl)
+		}
+		cfg.TLSReplication = b
+	}
+
 	// Canonical zero-config PQ-TLS bundle auto-load from /etc/hanzo/pq-zap-tls
 	// (overridable via HANZO_PQ_TLS_DIR or explicit per-file env vars).
 	explicitTLSDir := get("HANZO_PQ_TLS_DIR")
@@ -193,16 +232,26 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 			cfg.ZAPTLSCert = filepath.Join(tlsDir, "tls.crt")
 			cfg.ZAPTLSKey = filepath.Join(tlsDir, "tls.key")
 		}
+		if (cfg.TLSPort > 0 || cfg.TLSReplication) &&
+			cfg.TLSCA == "" && cfg.TLSCert == "" && cfg.TLSKey == "" {
+			cfg.TLSCA = filepath.Join(tlsDir, "ca.crt")
+			cfg.TLSCert = filepath.Join(tlsDir, "tls.crt")
+			cfg.TLSKey = filepath.Join(tlsDir, "tls.key")
+		}
 	}
 
 	if rawPort := get("KV_PORT"); rawPort != "" {
 		p, err := strconv.Atoi(rawPort)
-		if err != nil || p <= 0 || p > 65535 {
+		if err != nil || p < 0 || p > 65535 {
 			return Config{}, fmt.Errorf("%w: invalid KV_PORT %q", ErrInvalidConfig, rawPort)
 		}
 		cfg.Port = p
 		if get("KV_LOCAL_ADDR") == "" {
-			cfg.LocalAddr = fmt.Sprintf("127.0.0.1:%d", p)
+			if p > 0 {
+				cfg.LocalAddr = fmt.Sprintf("127.0.0.1:%d", p)
+			} else if cfg.TLSPort > 0 {
+				cfg.LocalAddr = fmt.Sprintf("tls://127.0.0.1:%d", cfg.TLSPort)
+			}
 		}
 	}
 	if rawMinRep := get("KV_MIN_REPLICAS_TO_WRITE"); rawMinRep != "" {
@@ -283,6 +332,25 @@ func (c Config) Validate() error {
 	if c.RenewInterval <= 0 || c.RenewInterval >= c.LeaseTTL {
 		return fmt.Errorf("%w: HANZO_HA_RENEW_INTERVAL (%s) must be > 0 and < HANZO_HA_LEASE_TTL (%s)",
 			ErrInvalidConfig, c.RenewInterval, c.LeaseTTL)
+	}
+	if c.Port == 0 && c.TLSPort == 0 {
+		return fmt.Errorf("%w: at least one of KV_PORT or KV_TLS_PORT must be > 0", ErrInvalidConfig)
+	}
+	if c.TLSPort > 0 || c.TLSReplication {
+		if c.TLSPort <= 0 {
+			return fmt.Errorf("%w: KV_TLS_PORT must be > 0 when KV_TLS_REPLICATION is enabled", ErrInvalidConfig)
+		}
+		if c.TLSCert == "" || c.TLSKey == "" || c.TLSCA == "" {
+			return fmt.Errorf("%w: KV_TLS_CERT, KV_TLS_KEY, and KV_TLS_CA are required when KV_TLS_PORT or KV_TLS_REPLICATION is enabled", ErrInvalidConfig)
+		}
+		if err := validateKVTLSGroups(c.TLSGroups); err != nil {
+			return err
+		}
+		switch strings.ToLower(c.TLSAuthClients) {
+		case "yes", "optional", "no":
+		default:
+			return fmt.Errorf("%w: invalid KV_TLS_AUTH_CLIENTS %q (must be yes, optional, or no)", ErrInvalidConfig, c.TLSAuthClients)
+		}
 	}
 	if c.ZAPPQListen != "" {
 		if c.ZAPTLSCert == "" || c.ZAPTLSKey == "" || c.ZAPTLSCA == "" {
@@ -851,6 +919,27 @@ func splitCSV(v string) []string {
 		}
 	}
 	return out
+}
+
+func validateKVTLSGroups(groups string) error {
+	tokens := strings.Split(groups, ":")
+	var valid int
+	for _, raw := range tokens {
+		g := strings.TrimSpace(raw)
+		if g == "" {
+			continue
+		}
+		switch strings.ToUpper(g) {
+		case "MLKEM1024", "ML-KEM-1024", "MLKEM768", "ML-KEM-768", "X25519MLKEM768":
+			valid++
+		default:
+			return fmt.Errorf("%w: KV_TLS_GROUPS group %q is forbidden (classical-only curves rejected fail-closed; use MLKEM1024)", ErrInvalidConfig, g)
+		}
+	}
+	if valid == 0 {
+		return fmt.Errorf("%w: KV_TLS_GROUPS must specify at least one post-quantum ML-KEM group (e.g. MLKEM1024)", ErrInvalidConfig)
+	}
+	return nil
 }
 
 func parseBool(v string) (bool, error) {

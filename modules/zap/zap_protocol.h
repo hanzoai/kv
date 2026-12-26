@@ -29,6 +29,11 @@ static inline uint32_t zap_read_u32(const uint8_t *buf) {
            ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
 }
 
+static inline uint32_t zap_read_u32be(const uint8_t *buf) {
+    return ((uint32_t)buf[0] << 24) | ((uint32_t)buf[1] << 16) |
+           ((uint32_t)buf[2] << 8) | (uint32_t)buf[3];
+}
+
 static inline void zap_write_u16(uint8_t *buf, uint16_t val) {
     buf[0] = val & 0xFF; buf[1] = (val >> 8) & 0xFF;
 }
@@ -36,6 +41,11 @@ static inline void zap_write_u16(uint8_t *buf, uint16_t val) {
 static inline void zap_write_u32(uint8_t *buf, uint32_t val) {
     buf[0] = val & 0xFF; buf[1] = (val >> 8) & 0xFF;
     buf[2] = (val >> 16) & 0xFF; buf[3] = (val >> 24) & 0xFF;
+}
+
+static inline void zap_write_u32be(uint8_t *buf, uint32_t val) {
+    buf[0] = (val >> 24) & 0xFF; buf[1] = (val >> 16) & 0xFF;
+    buf[2] = (val >> 8) & 0xFF; buf[3] = val & 0xFF;
 }
 
 typedef struct {

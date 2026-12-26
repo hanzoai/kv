@@ -14,6 +14,7 @@
 
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
@@ -25,6 +26,13 @@
 
 #define ZAP_BUF_SIZE          65536
 #define ZAP_THREAD_STACK_SIZE (512 * 1024)
+#define ZAP_IO_TIMEOUT_SEC    30
+
+#ifdef MSG_NOSIGNAL
+#define ZAP_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define ZAP_SEND_FLAGS 0
+#endif
 
 typedef struct {
     uint8_t recv_buf[ZAP_BUF_SIZE];
@@ -50,16 +58,187 @@ static int parse_port(const char *s, int *out_port) {
     return 1;
 }
 
+/* Read exactly n bytes. Returns 1 on full read, 0 on clean EOF at offset 0, -1 on error/truncated EOF. */
+static int read_exact(int fd, uint8_t *buf, size_t n, bool allow_clean_eof) {
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = recv(fd, buf + got, n - got, 0);
+        if (r > 0) {
+            got += (size_t)r;
+        } else if (r == 0) {
+            return (got == 0 && allow_clean_eof) ? 0 : -1;
+        } else {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+    }
+    return 1;
+}
+
+static int write_all(int fd, const uint8_t *buf, size_t n) {
+    size_t sent = 0;
+    while (sent < n) {
+        ssize_t w = send(fd, buf + sent, n - sent, ZAP_SEND_FLAGS);
+        if (w > 0) {
+            sent += (size_t)w;
+        } else if (w < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Read one complete ZAP frame (supporting both canonical 4-byte BE length-prefixed
+ * frames [u32be len][ZAP\0 ...] and legacy unframed [ZAP\0 ...] frames).
+ * Returns 1 on success, 0 on clean EOF before frame start, -1 on malformed/error.
+ */
+static int read_zap_frame(int fd, uint8_t *buf, size_t max_len,
+                          size_t *out_len, bool *out_framed) {
+    uint8_t lead[4];
+    int rc = read_exact(fd, lead, sizeof(lead), true);
+    if (rc <= 0) return rc;
+
+    if (memcmp(lead, ZAP_MAGIC, ZAP_MAGIC_LEN) == 0) {
+        /* Legacy unframed ZAP frame: header size field defines total bytes. */
+        *out_framed = false;
+        memcpy(buf, lead, sizeof(lead));
+        if (read_exact(fd, buf + 4, ZAP_HEADER_SIZE - 4, false) != 1)
+            return -1;
+        uint32_t total = zap_read_u32(buf + 12);
+        if (total < ZAP_HEADER_SIZE || total > max_len)
+            return -1;
+        if (total > ZAP_HEADER_SIZE) {
+            if (read_exact(fd, buf + ZAP_HEADER_SIZE, total - ZAP_HEADER_SIZE, false) != 1)
+                return -1;
+        }
+        *out_len = total;
+        return 1;
+    }
+
+    /* Canonical 4-byte big-endian length-prefixed ZAP frame. */
+    uint32_t frame_len = zap_read_u32be(lead);
+    if (frame_len < ZAP_HEADER_SIZE || frame_len > max_len)
+        return -1;
+    if (read_exact(fd, buf, frame_len, false) != 1)
+        return -1;
+    *out_framed = true;
+    *out_len = frame_len;
+    return 1;
+}
+
+static int send_zap_response(int client_fd, uint32_t status, const char *body,
+                             size_t body_len, bool framed) {
+    uint32_t resp_size = 0;
+    uint8_t *resp = zap_build_response(status, (const uint8_t *)body,
+                                       (uint32_t)body_len, &resp_size);
+    if (!resp) return -1;
+
+    int rc = 0;
+    if (framed) {
+        uint8_t len_prefix[4];
+        zap_write_u32be(len_prefix, resp_size);
+        rc = write_all(client_fd, len_prefix, sizeof(len_prefix));
+    }
+    if (rc == 0)
+        rc = write_all(client_fd, resp, resp_size);
+    free(resp);
+    return rc;
+}
+
+/* Format prefix + JSON-escaped string + suffix into dst without truncation overflow. */
+static size_t json_format_wrapped(char *dst, size_t dst_cap, const char *prefix,
+                                  const char *src, size_t src_len, const char *suffix) {
+    size_t plen = strlen(prefix);
+    size_t slen = strlen(suffix);
+    if (dst_cap <= plen + slen + 1) {
+        if (dst_cap > 0) dst[0] = '\0';
+        return 0;
+    }
+    size_t pos = 0;
+    memcpy(dst, prefix, plen);
+    pos += plen;
+    size_t limit = dst_cap - slen - 1;
+
+    for (size_t i = 0; i < src_len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') {
+            if (pos + 2 > limit) break;
+            dst[pos++] = '\\';
+            dst[pos++] = (char)c;
+        } else if (c == '\n') {
+            if (pos + 2 > limit) break;
+            dst[pos++] = '\\';
+            dst[pos++] = 'n';
+        } else if (c == '\r') {
+            if (pos + 2 > limit) break;
+            dst[pos++] = '\\';
+            dst[pos++] = 'r';
+        } else if (c == '\t') {
+            if (pos + 2 > limit) break;
+            dst[pos++] = '\\';
+            dst[pos++] = 't';
+        } else if (c == '\b') {
+            if (pos + 2 > limit) break;
+            dst[pos++] = '\\';
+            dst[pos++] = 'b';
+        } else if (c == '\f') {
+            if (pos + 2 > limit) break;
+            dst[pos++] = '\\';
+            dst[pos++] = 'f';
+        } else if (c < 0x20) {
+            if (pos + 6 > limit) break;
+            pos += (size_t)snprintf(dst + pos, limit - pos + 1, "\\u%04x", (unsigned int)c);
+        } else {
+            if (pos + 1 > limit) break;
+            dst[pos++] = (char)c;
+        }
+    }
+
+    memcpy(dst + pos, suffix, slen);
+    pos += slen;
+    dst[pos] = '\0';
+    return pos;
+}
+
+/* Unescape JSON string literal between [start, end) into newly allocated buffer. */
+static char *json_unescape_dup(const char *start, const char *end) {
+    size_t raw_len = (size_t)(end - start);
+    char *out = malloc(raw_len + 1);
+    if (!out) return NULL;
+    size_t j = 0;
+    for (size_t i = 0; i < raw_len; i++) {
+        if (start[i] == '\\' && i + 1 < raw_len) {
+            char next = start[++i];
+            switch (next) {
+                case '"':  out[j++] = '"';  break;
+                case '\\': out[j++] = '\\'; break;
+                case '/':  out[j++] = '/';  break;
+                case 'b':  out[j++] = '\b'; break;
+                case 'f':  out[j++] = '\f'; break;
+                case 'n':  out[j++] = '\n'; break;
+                case 'r':  out[j++] = '\r'; break;
+                case 't':  out[j++] = '\t'; break;
+                default:   out[j++] = next; break;
+            }
+        } else {
+            out[j++] = start[i];
+        }
+    }
+    out[j] = '\0';
+    return out;
+}
+
 /*
  * Extract a string value for a given key from a JSON object.
- * Handles simple JSON like {"key":"value","other":"thing"}.
+ * Handles simple JSON like {"key":"value","other":"thing"} including escaped quotes.
  * Returns a malloc'd string or NULL if not found. Caller must free().
  */
 static char *json_extract_string(const char *json, const char *key) {
     char search[256];
     const char *p, *start, *end;
-    size_t len;
-    char *result;
 
     snprintf(search, sizeof(search), "\"%s\"", key);
     p = strstr(json, search);
@@ -73,17 +252,18 @@ static char *json_extract_string(const char *json, const char *key) {
     p++; /* skip opening quote */
 
     start = p;
-    while (*p && !(*p == '"' && *(p - 1) != '\\'))
+    while (*p) {
+        if (*p == '\\' && *(p + 1)) {
+            p += 2;
+            continue;
+        }
+        if (*p == '"') break;
         p++;
+    }
     if (*p != '"') return NULL;
     end = p;
 
-    len = end - start;
-    result = malloc(len + 1);
-    if (!result) return NULL;
-    memcpy(result, start, len);
-    result[len] = '\0';
-    return result;
+    return json_unescape_dup(start, end);
 }
 
 /*
@@ -119,11 +299,17 @@ static int json_extract_string_array(const char *json, const char *key,
         p++; /* skip opening quote */
 
         const char *start = p;
-        while (*p && !(*p == '"' && *(p - 1) != '\\'))
+        while (*p) {
+            if (*p == '\\' && *(p + 1)) {
+                p += 2;
+                continue;
+            }
+            if (*p == '"') break;
             p++;
+        }
         if (*p != '"') break;
 
-        size_t len = p - start;
+        const char *end = p;
         p++; /* skip closing quote */
 
         if (count >= capacity) {
@@ -137,10 +323,8 @@ static int json_extract_string_array(const char *json, const char *key,
             }
             args = new_args;
         }
-        args[count] = malloc(len + 1);
+        args[count] = json_unescape_dup(start, end);
         if (args[count]) {
-            memcpy(args[count], start, len);
-            args[count][len] = '\0';
             count++;
         }
     }
@@ -151,16 +335,14 @@ static int json_extract_string_array(const char *json, const char *key,
 
 /*
  * Handle a single ZAP message — route to KV commands.
+ * Returns 0 on successful reply write, -1 on I/O failure.
  */
-static void handle_message(int client_fd, const uint8_t *data, size_t len,
-                           ZapScratch *scratch) {
+static int handle_message(int client_fd, const uint8_t *data, size_t len,
+                          bool framed, ZapScratch *scratch) {
     ZapHeader hdr;
     if (!zap_parse_header(data, len, &hdr)) {
         const char *err = "{\"error\":\"invalid ZAP message\"}";
-        uint32_t resp_size;
-        uint8_t *resp = zap_build_response(400, (const uint8_t *)err, strlen(err), &resp_size);
-        if (resp) { send(client_fd, resp, resp_size, 0); free(resp); }
-        return;
+        return send_zap_response(client_fd, 400, err, strlen(err), framed);
     }
 
     uint32_t path_len, body_len;
@@ -202,8 +384,7 @@ static void handle_message(int client_fd, const uint8_t *data, size_t len,
             if (reply && ValkeyModule_CallReplyType(reply) == VALKEYMODULE_REPLY_STRING) {
                 size_t rlen;
                 const char *rval = ValkeyModule_CallReplyStringPtr(reply, &rlen);
-                snprintf(result_buf, ZAP_BUF_SIZE,
-                         "{\"value\":\"%.*s\"}", (int)rlen, rval);
+                json_format_wrapped(result_buf, ZAP_BUF_SIZE, "{\"value\":\"", rval, rlen, "\"}");
                 result = result_buf;
             } else {
                 result = "{\"error\":\"not found\"}";
@@ -278,8 +459,7 @@ static void handle_message(int client_fd, const uint8_t *data, size_t len,
                     if (rtype == VALKEYMODULE_REPLY_STRING) {
                         size_t rlen;
                         const char *rval = ValkeyModule_CallReplyStringPtr(reply, &rlen);
-                        snprintf(result_buf, ZAP_BUF_SIZE,
-                                 "{\"result\":\"%.*s\"}", (int)rlen, rval);
+                        json_format_wrapped(result_buf, ZAP_BUF_SIZE, "{\"result\":\"", rval, rlen, "\"}");
                         result = result_buf;
                     } else if (rtype == VALKEYMODULE_REPLY_INTEGER) {
                         long long ival = ValkeyModule_CallReplyInteger(reply);
@@ -289,8 +469,7 @@ static void handle_message(int client_fd, const uint8_t *data, size_t len,
                     } else if (rtype == VALKEYMODULE_REPLY_ERROR) {
                         size_t rlen;
                         const char *rval = ValkeyModule_CallReplyStringPtr(reply, &rlen);
-                        snprintf(result_buf, ZAP_BUF_SIZE,
-                                 "{\"error\":\"%.*s\"}", (int)rlen, rval);
+                        json_format_wrapped(result_buf, ZAP_BUF_SIZE, "{\"error\":\"", rval, rlen, "\"}");
                         result = result_buf;
                         status = 400;
                     } else {
@@ -335,8 +514,7 @@ static void handle_message(int client_fd, const uint8_t *data, size_t len,
                             if (rtype == VALKEYMODULE_REPLY_STRING) {
                                 size_t rlen;
                                 const char *rval = ValkeyModule_CallReplyStringPtr(reply, &rlen);
-                                snprintf(result_buf, ZAP_BUF_SIZE,
-                                         "{\"result\":\"%.*s\"}", (int)rlen, rval);
+                                json_format_wrapped(result_buf, ZAP_BUF_SIZE, "{\"result\":\"", rval, rlen, "\"}");
                                 result = result_buf;
                             } else if (rtype == VALKEYMODULE_REPLY_INTEGER) {
                                 long long ival = ValkeyModule_CallReplyInteger(reply);
@@ -346,8 +524,7 @@ static void handle_message(int client_fd, const uint8_t *data, size_t len,
                             } else if (rtype == VALKEYMODULE_REPLY_ERROR) {
                                 size_t rlen;
                                 const char *rval = ValkeyModule_CallReplyStringPtr(reply, &rlen);
-                                snprintf(result_buf, ZAP_BUF_SIZE,
-                                         "{\"error\":\"%.*s\"}", (int)rlen, rval);
+                                json_format_wrapped(result_buf, ZAP_BUF_SIZE, "{\"error\":\"", rval, rlen, "\"}");
                                 result = result_buf;
                                 status = 400;
                             } else {
@@ -390,18 +567,11 @@ static void handle_message(int client_fd, const uint8_t *data, size_t len,
     ValkeyModule_ThreadSafeContextUnlock(ctx);
     ValkeyModule_FreeThreadSafeContext(ctx);
 
-    /* Send ZAP response */
-    uint32_t resp_size;
-    uint8_t *resp = zap_build_response(status, (const uint8_t *)result,
-                                        strlen(result), &resp_size);
-    if (resp) {
-        send(client_fd, resp, resp_size, 0);
-        free(resp);
-    }
+    return send_zap_response(client_fd, status, result, strlen(result), framed);
 }
 
 /*
- * Listener thread — accepts ZAP connections.
+ * Listener thread — accepts ZAP connections and serves persistent keepalive frames.
  * Heap-allocates ZapScratch so thread stack usage stays under 1 KiB (safe on
  * Alpine/musl's 128 KiB default pthread stack even under -O2 inlining).
  */
@@ -417,9 +587,22 @@ static void *zap_listener_thread(void *arg) {
             break;
         }
 
-        ssize_t n = recv(client_fd, scratch->recv_buf, ZAP_BUF_SIZE, 0);
-        if (n > 0)
-            handle_message(client_fd, scratch->recv_buf, (size_t)n, scratch);
+        struct timeval tv;
+        tv.tv_sec = ZAP_IO_TIMEOUT_SEC;
+        tv.tv_usec = 0;
+        setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        while (zap_running) {
+            size_t frame_len = 0;
+            bool framed = false;
+            int rc = read_zap_frame(client_fd, scratch->recv_buf, ZAP_BUF_SIZE,
+                                    &frame_len, &framed);
+            if (rc <= 0)
+                break;
+            if (handle_message(client_fd, scratch->recv_buf, frame_len, framed, scratch) != 0)
+                break;
+        }
 
         close(client_fd);
     }
