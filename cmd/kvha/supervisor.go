@@ -30,7 +30,7 @@ const (
 	defaultKVMinReplicas     = 1
 	defaultKVZAPModulePath   = "/usr/lib/kv/modules/zap.so"
 	defaultKVZAPBackendAddr  = "127.0.0.1:9654"
-	defaultHAEndpoints       = "127.0.0.1:2379"
+	defaultHAEndpoints       = "127.0.0.1:9182"
 	defaultHALeaseTTL        = 15 * time.Second
 	defaultHARenewInterval   = 5 * time.Second
 	defaultHAHealthAddr      = ":8008"

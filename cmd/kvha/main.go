@@ -20,7 +20,6 @@ import (
 	"syscall"
 	"time"
 
-	"hanzo.ai/ha/kine"
 	"hanzo.ai/ha/lease"
 )
 
@@ -45,17 +44,21 @@ func main() {
 		store = qkStore
 		haBackend = "quasarkeeper"
 	} else {
-		kineCfg, err := BuildKineConfig(cfg)
+		zapCfg, err := BuildHanzodZAPStoreConfig(cfg)
 		if err != nil {
 			logger.Error("HA TLS configuration error", "err", err)
 			os.Exit(1)
 		}
-		kineStore := kine.NewStore(kineCfg)
-		defer kineStore.Close()
-		store = kineStore
-		haReqPQ = kineCfg.RequirePQ
-		haPurePQ = kineCfg.PurePQ
-		haBackend = "kine"
+		zapStore, err := NewHanzodZAPStore(zapCfg)
+		if err != nil {
+			logger.Error("HA ZAP store initialization error", "err", err)
+			os.Exit(1)
+		}
+		defer zapStore.Close()
+		store = zapStore
+		haReqPQ = zapCfg.RequirePQ
+		haPurePQ = zapCfg.PurePQ
+		haBackend = "hanzod-zap"
 	}
 
 	logger.Info("starting hanzo-kv-ha supervisor (native Quasar HA + strict PQ ZAP)",

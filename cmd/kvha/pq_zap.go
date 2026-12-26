@@ -21,8 +21,17 @@ import (
 	"sync/atomic"
 	"time"
 
-	"hanzo.ai/ha/kine"
 	"zap-proto.io/go/transport"
+)
+
+var (
+	// ErrPQConfigRequired is returned fail-closed when Pure-PQ mTLS 1.3
+	// configuration is required but TLS materials are missing.
+	ErrPQConfigRequired = errors.New("kvha/zap: post-quantum TLS configuration is required (fail-closed)")
+
+	// ErrNonPQCertificate is returned fail-closed when a certificate or CA is
+	// not FIPS 204 ML-DSA-65 (or ML-DSA-65/87 CA).
+	ErrNonPQCertificate = errors.New("kvha/zap: peer TLS certificate is not FIPS 204 ML-DSA")
 )
 
 const (
@@ -386,27 +395,29 @@ func loadServerTLSConfig(certFile, keyFile, caFile string) (*tls.Config, bool, e
 }
 
 // LoadClientTLSConfig builds an unconditional Pure-PQ mTLS 1.3 client *tls.Config
-// (MLKEM1024 + ML-DSA-65 leaf / ML-DSA-65/87 CA) for connecting to hanzod Quasar (:2379).
+// (MLKEM1024 + ML-DSA-65 leaf / ML-DSA-65/87 CA) for connecting to hanzod Quasar ZAP (:9182).
 func LoadClientTLSConfig(caFile, certFile, keyFile, serverName string, insecureSkipVerify bool) (*tls.Config, error) {
 	tlsCfg, _, err := loadClientTLSConfig(caFile, certFile, keyFile, serverName, insecureSkipVerify)
 	return tlsCfg, err
 }
 
-// BuildKineConfig builds a strict Pure-PQ mTLS 1.3 kine.Config for hanzod
-// Quasar (:2379), failing closed if TLS materials are missing, insecure, or
-// non-ML-DSA-65.
-func BuildKineConfig(cfg Config) (kine.Config, error) {
+// BuildHanzodZAPStoreConfig builds a strict Pure-PQ mTLS 1.3 HanzodZAPStoreConfig
+// for hanzod Quasar binary ZAP (:9182), failing closed if TLS materials are
+// missing, insecure, or non-ML-DSA-65.
+func BuildHanzodZAPStoreConfig(cfg Config) (HanzodZAPStoreConfig, error) {
 	if err := cfg.validateFleetPQ(); err != nil {
-		return kine.Config{}, err
+		return HanzodZAPStoreConfig{}, err
 	}
 	haTLS, _, err := loadClientTLSConfig(
 		cfg.HATLSCA, cfg.HATLSCert, cfg.HATLSKey, cfg.HATLSServer, cfg.HATLSInsecure,
 	)
 	if err != nil {
-		return kine.Config{}, err
+		return HanzodZAPStoreConfig{}, err
 	}
-	return kine.Config{
+	return HanzodZAPStoreConfig{
 		Endpoints: cfg.HAEndpoints,
+		Service:   defaultZAPService,
+		NodeID:    cfg.NodeID,
 		TLSConfig: haTLS,
 		RequirePQ: true,
 		PurePQ:    true,
@@ -418,7 +429,7 @@ func loadClientTLSConfig(caFile, certFile, keyFile, serverName string, insecureS
 		return nil, false, fmt.Errorf("%w: HANZO_HA_TLS_INSECURE_SKIP_VERIFY is forbidden under Pure-PQ mTLS 1.3", ErrInvalidConfig)
 	}
 	if strings.TrimSpace(caFile) == "" || strings.TrimSpace(certFile) == "" || strings.TrimSpace(keyFile) == "" {
-		return nil, false, fmt.Errorf("%w: %w: HANZO_HA_TLS_CA, HANZO_HA_TLS_CERT, and HANZO_HA_TLS_KEY are required for Pure-PQ mTLS 1.3", ErrInvalidConfig, kine.ErrPQConfigRequired)
+		return nil, false, fmt.Errorf("%w: %w: HANZO_HA_TLS_CA, HANZO_HA_TLS_CERT, and HANZO_HA_TLS_KEY are required for Pure-PQ mTLS 1.3", ErrInvalidConfig, ErrPQConfigRequired)
 	}
 	pemBytes, err := os.ReadFile(caFile)
 	if err != nil {
@@ -433,7 +444,7 @@ func loadClientTLSConfig(caFile, certFile, keyFile, serverName string, insecureS
 		return nil, false, fmt.Errorf("parse HA TLS CA %s: %w", caFile, err)
 	}
 	if !caMLDSA {
-		return nil, false, fmt.Errorf("%w: %w: %w: HA TLS CA must use FIPS 204 ML-DSA-65/87 certificates", ErrInvalidConfig, transport.ErrPurePQRequired, kine.ErrNonPQCertificate)
+		return nil, false, fmt.Errorf("%w: %w: %w: HA TLS CA must use FIPS 204 ML-DSA-65/87 certificates", ErrInvalidConfig, transport.ErrPurePQRequired, ErrNonPQCertificate)
 	}
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
@@ -444,7 +455,7 @@ func loadClientTLSConfig(caFile, certFile, keyFile, serverName string, insecureS
 		return nil, false, fmt.Errorf("inspect HA client TLS certificate: %w", err)
 	}
 	if !certMLDSA {
-		return nil, false, fmt.Errorf("%w: %w: %w: HA client certificate must be FIPS 204 ML-DSA-65 leaf / ML-DSA-65/87 issuer", ErrInvalidConfig, transport.ErrPurePQRequired, kine.ErrNonPQCertificate)
+		return nil, false, fmt.Errorf("%w: %w: %w: HA client certificate must be FIPS 204 ML-DSA-65 leaf / ML-DSA-65/87 issuer", ErrInvalidConfig, transport.ErrPurePQRequired, ErrNonPQCertificate)
 	}
 	base := &tls.Config{
 		ServerName:   serverName,
@@ -453,7 +464,7 @@ func loadClientTLSConfig(caFile, certFile, keyFile, serverName string, insecureS
 	}
 	strict, err := fleetTLS(base, false)
 	if err != nil {
-		return nil, false, fmt.Errorf("%w: %w: %w", transport.ErrPurePQRequired, kine.ErrNonPQCertificate, err)
+		return nil, false, fmt.Errorf("%w: %w: %w", transport.ErrPurePQRequired, ErrNonPQCertificate, err)
 	}
-	return kine.PurePQTLSConfig(strict), true, nil
+	return transport.PurePQTLSConfig(strict), true, nil
 }

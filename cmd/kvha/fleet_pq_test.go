@@ -34,11 +34,11 @@ func TestNativeFleetPQMutualAuthentication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	kc, err := BuildKineConfig(cfg)
+	hc, err := BuildHanzodZAPStoreConfig(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !kc.PurePQ || !kc.RequirePQ || kc.TLSConfig == nil || kc.TLSConfig.InsecureSkipVerify || kc.TLSConfig.RootCAs == nil || len(kc.TLSConfig.Certificates) == 0 {
+	if !hc.PurePQ || !hc.RequirePQ || hc.TLSConfig == nil || hc.TLSConfig.InsecureSkipVerify || hc.TLSConfig.RootCAs == nil || len(hc.TLSConfig.Certificates) == 0 {
 		t.Fatal("missing verified native HA client configuration")
 	}
 	srv, pure, err := LoadServerTLSConfigForConfig(cfg)
@@ -48,7 +48,7 @@ func TestNativeFleetPQMutualAuthentication(t *testing.T) {
 	if !pure || srv.ClientAuth != tls.RequireAndVerifyClientCert || srv.ClientCAs == nil {
 		t.Fatal("missing verified native ZAP client authentication")
 	}
-	for _, conf := range []*tls.Config{srv, kc.TLSConfig} {
+	for _, conf := range []*tls.Config{srv, hc.TLSConfig} {
 		if conf.VerifyConnection == nil || conf.MinVersion != tls.VersionTLS13 || conf.MaxVersion != tls.VersionTLS13 || !conf.SessionTicketsDisabled || len(conf.CurvePreferences) != 1 || conf.CurvePreferences[0] != tls.MLKEM1024 {
 			t.Fatal("fleet TLS pinning lost")
 		}
@@ -77,7 +77,7 @@ func TestNativeFleetPQMutualAuthentication(t *testing.T) {
 		})
 	}
 	cfg.HATLSInsecure = true
-	if _, err := BuildKineConfig(cfg); !errors.Is(err, ErrInvalidConfig) {
+	if _, err := BuildHanzodZAPStoreConfig(cfg); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatal("HA builder accepted skip verify")
 	}
 	cfg.HATLSInsecure = false
@@ -146,8 +146,8 @@ func TestZeroConfigDefaultPQTLSDir(t *testing.T) {
 		cfg.ZAPTLSKey != filepath.Join(dir, "tls.key") {
 		t.Fatalf("unexpected auto-loaded TLS paths: %+v", cfg)
 	}
-	if _, err := BuildKineConfig(cfg); err != nil {
-		t.Fatalf("BuildKineConfig(auto-loaded): %v", err)
+	if _, err := BuildHanzodZAPStoreConfig(cfg); err != nil {
+		t.Fatalf("BuildHanzodZAPStoreConfig(auto-loaded): %v", err)
 	}
 	if _, pure, err := LoadServerTLSConfigForConfig(cfg); err != nil || !pure {
 		t.Fatalf("LoadServerTLSConfigForConfig(auto-loaded): pure=%v err=%v", pure, err)

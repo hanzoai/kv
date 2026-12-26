@@ -101,7 +101,7 @@ func testConfig(nodeID, advertiseAddr string) Config {
 		MasterName:         "hanzo-kv",
 		MinReplicasToWrite: 1,
 		ManagedProcess:     false,
-		HAEndpoints:        []string{"127.0.0.1:2379"},
+		HAEndpoints:        []string{"127.0.0.1:9182"},
 		LeaseKey:           CanonicalKVLeaseKey(),
 		LeaseTTL:           15 * time.Second,
 		RenewInterval:      5 * time.Second,
