@@ -77,5 +77,5 @@ require (
 	lux.network/pulsar v1.9.8 // indirect
 	lux.network/sampler v1.2.1 // indirect
 	lux.network/threshold v1.12.19 // indirect
-	lux.network/zap v1.2.14 // indirect
+	lux.network/zap v1.2.15-0.20261227074439-9babd1952550 // indirect
 )
