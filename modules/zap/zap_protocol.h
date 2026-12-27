@@ -87,13 +87,16 @@ static inline const uint8_t *zap_read_bytes(const uint8_t *data, size_t data_len
     return (const uint8_t *)zap_read_text(data, data_len, obj_off, field_off, out_len);
 }
 
-static inline uint8_t *zap_build_response(uint32_t status, const uint8_t *body,
-                                            uint32_t body_len, uint32_t *out_size) {
+/* Write a ZAP response directly into caller-provided buffer (zero heap allocations).
+ * Returns total bytes written, or 0 if cap is insufficient. */
+static inline uint32_t zap_write_response(uint8_t *buf, size_t cap,
+                                          uint32_t status, const uint8_t *body,
+                                          uint32_t body_len) {
     uint32_t total = (ZAP_HEADER_SIZE + 20 + body_len + 7) & ~7U;
-    uint8_t *buf = (uint8_t *)calloc(1, total);
-    if (!buf) { *out_size = 0; return NULL; }
+    if (total > cap) return 0;
     memcpy(buf, ZAP_MAGIC, ZAP_MAGIC_LEN);
     zap_write_u16(buf + 4, ZAP_VERSION);
+    zap_write_u16(buf + 6, 0);
     zap_write_u32(buf + 8, ZAP_HEADER_SIZE);
     zap_write_u32(buf + 12, total);
     uint32_t root = ZAP_HEADER_SIZE;
@@ -101,8 +104,20 @@ static inline uint8_t *zap_build_response(uint32_t status, const uint8_t *body,
     int32_t rel = (int32_t)(20 - ZAP_RESP_BODY);
     zap_write_u32(buf + root + ZAP_RESP_BODY, (uint32_t)rel);
     zap_write_u32(buf + root + ZAP_RESP_BODY + 4, body_len);
+    /* Zero reserved bytes [root+12..root+20) and trailing alignment padding. */
+    memset(buf + root + 12, 0, 8);
     if (body && body_len > 0) memcpy(buf + root + 20, body, body_len);
-    *out_size = total;
+    uint32_t data_end = root + 20 + body_len;
+    if (total > data_end) memset(buf + data_end, 0, total - data_end);
+    return total;
+}
+
+static inline uint8_t *zap_build_response(uint32_t status, const uint8_t *body,
+                                            uint32_t body_len, uint32_t *out_size) {
+    uint32_t total = (ZAP_HEADER_SIZE + 20 + body_len + 7) & ~7U;
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (!buf) { *out_size = 0; return NULL; }
+    *out_size = zap_write_response(buf, total, status, body, body_len);
     return buf;
 }
 

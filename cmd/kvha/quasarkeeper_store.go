@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -37,7 +38,8 @@ const (
 	qkACLAll int32 = 0x1F
 
 	qkMaxFrameSize   = 4 << 20 // 4 MiB safety cap for lease payloads
-	qkStatWireBytes  = 68      // 4*int64 + 3*int32 + int64 + 2*int32 + int64
+	qkMaxRetainedBuf = 64 * 1024
+	qkStatWireBytes  = 68 // 4*int64 + 3*int32 + int64 + 2*int32 + int64
 	qkDefaultTimeout = 5 * time.Second
 )
 
@@ -53,6 +55,9 @@ type QuasarKeeperStore struct {
 
 	mu      sync.Mutex
 	conn    net.Conn
+	br      *bufio.Reader
+	txBuf   []byte
+	rxBuf   []byte
 	nextXID int32
 	epIdx   int
 	closed  bool
@@ -76,6 +81,8 @@ func NewQuasarKeeperStore(endpoints []string, sessionTimeout time.Duration) *Qua
 		endpoints:      clean,
 		sessionTimeout: sessionTimeout,
 		dialTimeout:    qkDefaultTimeout,
+		txBuf:          make([]byte, 0, 512),
+		rxBuf:          make([]byte, 0, 512),
 	}
 }
 
@@ -118,13 +125,18 @@ func (s *QuasarKeeperStore) ensureConnLocked(ctx context.Context) error {
 	var lastErr error
 	for attempt := 0; attempt < len(s.endpoints); attempt++ {
 		ep := s.endpoints[(s.epIdx+attempt)%len(s.endpoints)]
-		dialer := net.Dialer{Timeout: s.dialTimeout}
+		dialer := net.Dialer{Timeout: s.dialTimeout, KeepAlive: 30 * time.Second}
 		conn, err := dialer.DialContext(ctx, "tcp", ep)
 		if err != nil {
 			lastErr = fmt.Errorf("dial %s: %w", ep, err)
 			continue
 		}
-		if err := s.handshake(ctx, conn); err != nil {
+		if s.br == nil {
+			s.br = bufio.NewReaderSize(conn, 4096)
+		} else {
+			s.br.Reset(conn)
+		}
+		if err := s.handshake(ctx, conn, s.br); err != nil {
 			_ = conn.Close()
 			lastErr = fmt.Errorf("handshake %s: %w", ep, err)
 			continue
@@ -137,7 +149,7 @@ func (s *QuasarKeeperStore) ensureConnLocked(ctx context.Context) error {
 	return fmt.Errorf("%w: %v", lease.ErrQuorumLost, lastErr)
 }
 
-func (s *QuasarKeeperStore) handshake(ctx context.Context, conn net.Conn) error {
+func (s *QuasarKeeperStore) handshake(ctx context.Context, conn net.Conn, r io.Reader) error {
 	deadline := time.Now().Add(s.dialTimeout)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
@@ -147,22 +159,18 @@ func (s *QuasarKeeperStore) handshake(ctx context.Context, conn net.Conn) error 
 	}
 	// Standard 44-byte ZooKeeper / ClickHouse Keeper ConnectRequest:
 	//   len(44) | protoVer(0) | lastZxid(0) | timeoutMs | sessionID(0) | passwdLen(16) | passwd[16]
-	var buf bytes.Buffer
-	writeInt32(&buf, 44)
-	writeInt32(&buf, 0)
-	writeInt64(&buf, 0)
+	var hs [48]byte
+	binary.BigEndian.PutUint32(hs[0:4], 44)
 	timeoutMs := int32(s.sessionTimeout.Milliseconds())
 	if timeoutMs < 3000 {
 		timeoutMs = 3000
 	}
-	writeInt32(&buf, timeoutMs)
-	writeInt64(&buf, 0)
-	writeInt32(&buf, 16)
-	buf.Write(make([]byte, 16))
-	if _, err := conn.Write(buf.Bytes()); err != nil {
+	binary.BigEndian.PutUint32(hs[16:20], uint32(timeoutMs))
+	binary.BigEndian.PutUint32(hs[28:32], 16)
+	if _, err := conn.Write(hs[:]); err != nil {
 		return err
 	}
-	resp, err := readFrame(conn)
+	resp, err := s.readFrameLocked(r)
 	if err != nil {
 		return err
 	}
@@ -172,14 +180,43 @@ func (s *QuasarKeeperStore) handshake(ctx context.Context, conn net.Conn) error 
 	return nil
 }
 
-func (s *QuasarKeeperStore) roundTrip(ctx context.Context, op int32, payload []byte) (int32, []byte, error) {
+func (s *QuasarKeeperStore) readFrameLocked(r io.Reader) ([]byte, error) {
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+		return nil, err
+	}
+	n := int32(binary.BigEndian.Uint32(lenBuf[:]))
+	if n < 0 || n > qkMaxFrameSize {
+		return nil, fmt.Errorf("quasarkeeper: invalid frame length %d", n)
+	}
+	need := int(n)
+	if cap(s.rxBuf) < need {
+		s.rxBuf = make([]byte, need)
+	} else {
+		s.rxBuf = s.rxBuf[:need]
+	}
+	if _, err := io.ReadFull(r, s.rxBuf); err != nil {
+		return nil, err
+	}
+	return s.rxBuf, nil
+}
+
+// roundTripLocked encodes the frame into s.txBuf, sends it in a single Write,
+// reads the reply into s.rxBuf, and invokes decode(errCode, body) while s.mu
+// is still held so body slices need zero copying.
+func (s *QuasarKeeperStore) roundTrip(
+	ctx context.Context,
+	op int32,
+	buildPayload func(dst []byte) []byte,
+	decode func(errCode int32, body []byte) error,
+) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	var lastErr error
 	for retry := 0; retry < 2; retry++ {
 		if err := s.ensureConnLocked(ctx); err != nil {
-			return 0, nil, err
+			return err
 		}
 		xid := s.nextXID
 		s.nextXID++
@@ -195,12 +232,16 @@ func (s *QuasarKeeperStore) roundTrip(ctx context.Context, op int32, payload []b
 			continue
 		}
 
-		var frame bytes.Buffer
-		writeInt32(&frame, int32(8+len(payload)))
-		writeInt32(&frame, xid)
-		writeInt32(&frame, op)
-		frame.Write(payload)
-		if _, err := s.conn.Write(frame.Bytes()); err != nil {
+		// Reserve 12-byte header: [len:4][xid:4][op:4], append payload directly into s.txBuf.
+		buf := s.txBuf[:0]
+		buf = append(buf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+		buf = buildPayload(buf)
+		binary.BigEndian.PutUint32(buf[0:4], uint32(len(buf)-4))
+		binary.BigEndian.PutUint32(buf[4:8], uint32(xid))
+		binary.BigEndian.PutUint32(buf[8:12], uint32(op))
+		s.txBuf = buf
+
+		if _, err := s.conn.Write(buf); err != nil {
 			_ = s.closeLocked()
 			s.epIdx = (s.epIdx + 1) % len(s.endpoints)
 			lastErr = err
@@ -209,7 +250,7 @@ func (s *QuasarKeeperStore) roundTrip(ctx context.Context, op int32, payload []b
 
 		// Read replies, skipping any unsolicited watch notification (xid == -1).
 		for {
-			resp, err := readFrame(s.conn)
+			resp, err := s.readFrameLocked(s.br)
 			if err != nil {
 				_ = s.closeLocked()
 				s.epIdx = (s.epIdx + 1) % len(s.endpoints)
@@ -218,7 +259,7 @@ func (s *QuasarKeeperStore) roundTrip(ctx context.Context, op int32, payload []b
 			}
 			if len(resp) < 16 {
 				_ = s.closeLocked()
-				return 0, nil, fmt.Errorf("quasarkeeper: short reply frame (%d bytes)", len(resp))
+				return fmt.Errorf("quasarkeeper: short reply frame (%d bytes)", len(resp))
 			}
 			rxid := int32(binary.BigEndian.Uint32(resp[0:4]))
 			if rxid == -1 {
@@ -226,16 +267,29 @@ func (s *QuasarKeeperStore) roundTrip(ctx context.Context, op int32, payload []b
 			}
 			if rxid != xid {
 				_ = s.closeLocked()
-				return 0, nil, fmt.Errorf("quasarkeeper: mismatched xid got %d want %d", rxid, xid)
+				return fmt.Errorf("quasarkeeper: mismatched xid got %d want %d", rxid, xid)
 			}
 			errCode := int32(binary.BigEndian.Uint32(resp[12:16]))
-			return errCode, resp[16:], nil
+			derr := decode(errCode, resp[16:])
+			if cap(s.rxBuf) > qkMaxRetainedBuf {
+				s.rxBuf = make([]byte, 0, 512)
+			}
+			if cap(s.txBuf) > qkMaxRetainedBuf {
+				s.txBuf = make([]byte, 0, 512)
+			}
+			return derr
 		}
 	}
-	return 0, nil, fmt.Errorf("%w: %v", lease.ErrQuorumLost, lastErr)
+	return fmt.Errorf("%w: %v", lease.ErrQuorumLost, lastErr)
 }
 
 func normalizeKey(key string) string {
+	// Fast path for already-canonical paths like "/hanzo/ha/kv/master".
+	if len(key) > 0 && key[0] == '/' &&
+		(len(key) == 1 || key[len(key)-1] != '/') &&
+		key[len(key)-1] > ' ' && !strings.Contains(key, "//") {
+		return key
+	}
 	k := strings.TrimSpace(key)
 	if !strings.HasPrefix(k, "/") {
 		k = "/" + k
@@ -252,39 +306,43 @@ func normalizeKey(key string) string {
 // Get retrieves the current writer lease record from Quasar Keeper.
 func (s *QuasarKeeperStore) Get(ctx context.Context, key string) (lease.Record, error) {
 	path := normalizeKey(key)
-	var req bytes.Buffer
-	writeString(&req, path)
-	req.WriteByte(0) // watch = false
-
-	errCode, body, err := s.roundTrip(ctx, qkOpGet, req.Bytes())
+	var rec lease.Record
+	err := s.roundTrip(ctx, qkOpGet, func(dst []byte) []byte {
+		dst = appendZKString(dst, path)
+		return append(dst, 0) // watch = false
+	}, func(errCode int32, body []byte) error {
+		if errCode == qkErrNoNode {
+			rec = lease.Record{Exists: false}
+			return nil
+		}
+		if errCode != qkErrOK {
+			return fmt.Errorf("quasarkeeper get %s: error code %d", path, errCode)
+		}
+		data, rest, err := readBytesZeroCopy(body)
+		if err != nil {
+			return fmt.Errorf("quasarkeeper get %s decode data: %w", path, err)
+		}
+		ver, err := readStatVersion(rest)
+		if err != nil {
+			return fmt.Errorf("quasarkeeper get %s decode stat: %w", path, err)
+		}
+		var wl lease.WriterLease
+		if len(data) > 0 {
+			if err := json.Unmarshal(data, &wl); err != nil {
+				return fmt.Errorf("quasarkeeper get %s unmarshal lease: %w", path, err)
+			}
+		}
+		rec = lease.Record{
+			Lease:  wl,
+			ModRev: int64(ver),
+			Exists: true,
+		}
+		return nil
+	})
 	if err != nil {
 		return lease.Record{}, err
 	}
-	if errCode == qkErrNoNode {
-		return lease.Record{Exists: false}, nil
-	}
-	if errCode != qkErrOK {
-		return lease.Record{}, fmt.Errorf("quasarkeeper get %s: error code %d", path, errCode)
-	}
-	data, rest, err := readBytes(body)
-	if err != nil {
-		return lease.Record{}, fmt.Errorf("quasarkeeper get %s decode data: %w", path, err)
-	}
-	ver, err := readStatVersion(rest)
-	if err != nil {
-		return lease.Record{}, fmt.Errorf("quasarkeeper get %s decode stat: %w", path, err)
-	}
-	var wl lease.WriterLease
-	if len(data) > 0 {
-		if err := json.Unmarshal(data, &wl); err != nil {
-			return lease.Record{}, fmt.Errorf("quasarkeeper get %s unmarshal lease: %w", path, err)
-		}
-	}
-	return lease.Record{
-		Lease:  wl,
-		ModRev: int64(ver),
-		Exists: true,
-	}, nil
+	return rec, nil
 }
 
 func (s *QuasarKeeperStore) ensureParents(ctx context.Context, path string) error {
@@ -295,7 +353,7 @@ func (s *QuasarKeeperStore) ensureParents(ctx context.Context, path string) erro
 	cur := ""
 	for _, part := range parts[:len(parts)-1] {
 		cur += "/" + part
-		errCode, _, err := s.createNode(ctx, cur, nil)
+		errCode, err := s.createNode(ctx, cur, nil)
 		if err != nil {
 			return err
 		}
@@ -306,18 +364,24 @@ func (s *QuasarKeeperStore) ensureParents(ctx context.Context, path string) erro
 	return nil
 }
 
-func (s *QuasarKeeperStore) createNode(ctx context.Context, path string, data []byte) (int32, []byte, error) {
-	var req bytes.Buffer
-	writeString(&req, path)
-	writeBytes(&req, data)
-	// ACL vector: 1 entry (world:anyone, ACLAll)
-	writeInt32(&req, 1)
-	writeInt32(&req, qkACLAll)
-	writeString(&req, "world")
-	writeString(&req, "anyone")
-	// flags = 0 (persistent; lease TTL + monotonic epoch enforced by hanzo.ai/ha/lease.Elector)
-	writeInt32(&req, 0)
-	return s.roundTrip(ctx, qkOpCreate, req.Bytes())
+func (s *QuasarKeeperStore) createNode(ctx context.Context, path string, data []byte) (int32, error) {
+	var outCode int32
+	err := s.roundTrip(ctx, qkOpCreate, func(dst []byte) []byte {
+		dst = appendZKString(dst, path)
+		dst = appendZKBytes(dst, data)
+		// ACL vector: 1 entry (world:anyone, ACLAll)
+		dst = appendZKInt32(dst, 1)
+		dst = appendZKInt32(dst, qkACLAll)
+		dst = appendZKString(dst, "world")
+		dst = appendZKString(dst, "anyone")
+		// flags = 0 (persistent; lease TTL + monotonic epoch enforced by hanzo.ai/ha/lease.Elector)
+		dst = appendZKInt32(dst, 0)
+		return dst
+	}, func(errCode int32, _ []byte) error {
+		outCode = errCode
+		return nil
+	})
+	return outCode, err
 }
 
 // Create atomically creates key if it does not already exist.
@@ -333,7 +397,7 @@ func (s *QuasarKeeperStore) Create(ctx context.Context, key string, next lease.W
 	if err != nil {
 		return false, lease.Record{}, err
 	}
-	errCode, _, err := s.createNode(ctx, path, raw)
+	errCode, err := s.createNode(ctx, path, raw)
 	if err != nil {
 		return false, lease.Record{}, err
 	}
@@ -364,20 +428,29 @@ func (s *QuasarKeeperStore) CompareAndSwap(ctx context.Context, key string, expe
 	if err != nil {
 		return false, lease.Record{}, err
 	}
-	var req bytes.Buffer
-	writeString(&req, path)
-	writeBytes(&req, raw)
-	writeInt32(&req, int32(expectedModRev))
-
-	errCode, body, err := s.roundTrip(ctx, qkOpSet, req.Bytes())
+	var (
+		errCode int32
+		ver     int32
+	)
+	err = s.roundTrip(ctx, qkOpSet, func(dst []byte) []byte {
+		dst = appendZKString(dst, path)
+		dst = appendZKBytes(dst, raw)
+		return appendZKInt32(dst, int32(expectedModRev))
+	}, func(code int32, body []byte) error {
+		errCode = code
+		if code == qkErrOK {
+			var verr error
+			ver, verr = readStatVersion(body)
+			if verr != nil {
+				return fmt.Errorf("quasarkeeper set %s decode stat: %w", path, verr)
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return false, lease.Record{}, err
 	}
 	if errCode == qkErrOK {
-		ver, err := readStatVersion(body)
-		if err != nil {
-			return false, lease.Record{}, fmt.Errorf("quasarkeeper set %s decode stat: %w", path, err)
-		}
 		return true, lease.Record{
 			Lease:  next,
 			ModRev: int64(ver),
@@ -397,10 +470,14 @@ func (s *QuasarKeeperStore) CompareAndSwap(ctx context.Context, key string, expe
 // Delete removes key (version -1 ignores version). Used by tests and cleanup tooling.
 func (s *QuasarKeeperStore) Delete(ctx context.Context, key string, version int32) error {
 	path := normalizeKey(key)
-	var req bytes.Buffer
-	writeString(&req, path)
-	writeInt32(&req, version)
-	errCode, _, err := s.roundTrip(ctx, qkOpRemove, req.Bytes())
+	var errCode int32
+	err := s.roundTrip(ctx, qkOpRemove, func(dst []byte) []byte {
+		dst = appendZKString(dst, path)
+		return appendZKInt32(dst, version)
+	}, func(code int32, _ []byte) error {
+		errCode = code
+		return nil
+	})
 	if err != nil {
 		return err
 	}
@@ -408,6 +485,23 @@ func (s *QuasarKeeperStore) Delete(ctx context.Context, key string, version int3
 		return fmt.Errorf("quasarkeeper delete %s: error code %d", path, errCode)
 	}
 	return nil
+}
+
+func appendZKInt32(dst []byte, v int32) []byte {
+	return binary.BigEndian.AppendUint32(dst, uint32(v))
+}
+
+func appendZKString(dst []byte, s string) []byte {
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(s)))
+	return append(dst, s...)
+}
+
+func appendZKBytes(dst []byte, v []byte) []byte {
+	if v == nil {
+		return binary.BigEndian.AppendUint32(dst, ^uint32(0)) // -1
+	}
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(v)))
+	return append(dst, v...)
 }
 
 func readFrame(r io.Reader) ([]byte, error) {
@@ -452,7 +546,7 @@ func writeString(b *bytes.Buffer, s string) {
 	b.WriteString(s)
 }
 
-func readBytes(buf []byte) ([]byte, []byte, error) {
+func readBytesZeroCopy(buf []byte) ([]byte, []byte, error) {
 	if len(buf) < 4 {
 		return nil, nil, io.ErrUnexpectedEOF
 	}
@@ -464,9 +558,17 @@ func readBytes(buf []byte) ([]byte, []byte, error) {
 	if n < 0 || int(n) > len(buf) {
 		return nil, nil, fmt.Errorf("invalid byte slice length %d (rem=%d)", n, len(buf))
 	}
-	out := make([]byte, n)
-	copy(out, buf[:n])
-	return out, buf[n:], nil
+	return buf[:n], buf[n:], nil
+}
+
+func readBytes(buf []byte) ([]byte, []byte, error) {
+	slice, rest, err := readBytesZeroCopy(buf)
+	if err != nil || slice == nil {
+		return slice, rest, err
+	}
+	out := make([]byte, len(slice))
+	copy(out, slice)
+	return out, rest, nil
 }
 
 func readStatVersion(buf []byte) (int32, error) {

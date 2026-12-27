@@ -25,6 +25,22 @@
 
 #include "zap_module.c"
 
+static int read_exact(int fd, uint8_t *buf, size_t n, bool allow_clean_eof) {
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = recv(fd, buf + got, n - got, 0);
+        if (r > 0) {
+            got += (size_t)r;
+        } else if (r == 0) {
+            return (got == 0 && allow_clean_eof) ? 0 : -1;
+        } else {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+    }
+    return 1;
+}
+
 /* --- Mock ValkeyModule runtime --- */
 
 typedef struct {
@@ -399,16 +415,49 @@ int main(void) {
         out[copy] = '\0';
         assert(strcmp(out, "{\"value\":\"a\\\"b\\\\c\\nd\"}") == 0);
 
+        /* Request 3 & 4 pipelined in a SINGLE send() on the SAME keepalive connection */
+        uint32_t p1_len = 0, p2_len = 0;
+        uint8_t *p1 = build_zap_request("/set", "{\"key\":\"pipe\",\"value\":\"ok\"}", &p1_len);
+        uint8_t *p2 = build_zap_request("/get", "{\"key\":\"pipe\"}", &p2_len);
+        uint8_t *batch = malloc(4 + p1_len + 4 + p2_len);
+        assert(batch != NULL);
+        zap_write_u32be(batch, p1_len);
+        memcpy(batch + 4, p1, p1_len);
+        zap_write_u32be(batch + 4 + p1_len, p2_len);
+        memcpy(batch + 4 + p1_len + 4, p2, p2_len);
+        assert(write_all(fd, batch, 4 + p1_len + 4 + p2_len) == 0);
+        free(batch);
+        free(p1);
+        free(p2);
+
+        /* Read both pipelined responses */
+        assert(read_exact(fd, rlp, 4, false) == 1);
+        rlen = zap_read_u32be(rlp);
+        assert(rlen > ZAP_HEADER_SIZE && rlen < 4096);
+        assert(read_exact(fd, rbuf, rlen, false) == 1);
+        assert(zap_parse_header(rbuf, rlen, &rhdr));
+        assert(zap_read_u32(rbuf + rhdr.root_offset + ZAP_RESP_STATUS) == 200);
+
+        assert(read_exact(fd, rlp, 4, false) == 1);
+        rlen = zap_read_u32be(rlp);
+        assert(rlen > ZAP_HEADER_SIZE && rlen < 4096);
+        assert(read_exact(fd, rbuf, rlen, false) == 1);
+        assert(zap_parse_header(rbuf, rlen, &rhdr));
+        assert(zap_read_u32(rbuf + rhdr.root_offset + ZAP_RESP_STATUS) == 200);
+        rbody = zap_read_text(rbuf, rlen, rhdr.root_offset, ZAP_RESP_BODY, &rbody_len);
+        assert(rbody != NULL && rbody_len == strlen("{\"value\":\"ok\"}"));
+        assert(memcmp(rbody, "{\"value\":\"ok\"}", rbody_len) == 0);
+
         close(fd);
     }
 
     assert(ValkeyModule_OnUnload(fake_ctx) == VALKEYMODULE_OK);
 
     assert(mock_unlocked_calls == 0);
-    assert(mock_gil_locks == 9);
-    assert(mock_gil_unlocks == 9);
+    assert(mock_gil_locks == 11);
+    assert(mock_gil_unlocks == 11);
     assert(mock_gil_held == 0);
 
-    printf("PASS: zap_module_test (128 KiB musl stack + keepalive + BE framing + JSON escaping + GIL locking)\n");
+    printf("PASS: zap_module_test (128 KiB musl stack + keepalive + pipelining + BE framing + JSON escaping + GIL locking)\n");
     return 0;
 }

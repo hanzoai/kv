@@ -37,7 +37,15 @@ var (
 const (
 	defaultPQZAPDialTimeout      = 3 * time.Second
 	defaultPQZAPHandshakeTimeout = 5 * time.Second
+	pqZAPCopyBufSize             = 32 * 1024
 )
+
+var pqZAPCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, pqZAPCopyBufSize)
+		return &b
+	},
+}
 
 // ErrZAPWriteFenced is returned when a PQ ZAP connection is refused because
 // write fencing is enabled and this node does not currently hold write authorization.
@@ -227,19 +235,26 @@ func (g *PQZAPGateway) handleConn(ctx context.Context, conn net.Conn) {
 		)
 		return
 	}
+	if tcpConn, ok := backend.(*net.TCPConn); ok {
+		_ = tcpConn.SetNoDelay(true)
+	}
 	defer backend.Close()
 
 	var proxyWG sync.WaitGroup
 	proxyWG.Add(1)
 	go func() {
 		defer proxyWG.Done()
-		_, _ = io.Copy(backend, tc)
+		bufPtr := pqZAPCopyBufPool.Get().(*[]byte)
+		defer pqZAPCopyBufPool.Put(bufPtr)
+		_, _ = io.CopyBuffer(backend, tc, *bufPtr)
 		if tcpConn, ok := backend.(*net.TCPConn); ok {
 			_ = tcpConn.CloseWrite()
 		}
 	}()
 
-	_, _ = io.Copy(tc, backend)
+	bufPtr := pqZAPCopyBufPool.Get().(*[]byte)
+	_, _ = io.CopyBuffer(tc, backend, *bufPtr)
+	pqZAPCopyBufPool.Put(bufPtr)
 	_ = tc.Close()
 	_ = backend.Close()
 	proxyWG.Wait()

@@ -531,4 +531,117 @@ func TestRESPClientWireProtocol(t *testing.T) {
 	if !sawAuth1 || !sawAuth2 {
 		t.Fatalf("expected both 1-arg and 2-arg AUTH commands, saw=%v", seenCmds)
 	}
+	_ = c1.Close()
+	_ = c2.Close()
+}
+
+func TestRESPClientPersistentPoolReconnectAndEdgeValues(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	var (
+		mu          sync.Mutex
+		accepts     int
+		activeConns []net.Conn
+		largeVal    = strings.Repeat("Z", 8192)
+	)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			accepts++
+			activeConns = append(activeConns, conn)
+			mu.Unlock()
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				w := bufio.NewWriter(c)
+				for {
+					val, err := readRESPValue(r)
+					if err != nil || val.kind != '*' || len(val.arr) == 0 {
+						return
+					}
+					switch strings.ToUpper(val.arr[0].str) {
+					case "PING":
+						_, _ = w.WriteString("+PONG\r\n")
+					case "BIG":
+						_, _ = fmt.Fprintf(w, "$%d\r\n%s\r\n", len(largeVal), largeVal)
+					case "EMPTY":
+						_, _ = w.WriteString("$0\r\n\r\n")
+					case "NULL":
+						_, _ = w.WriteString("$-1\r\n")
+					case "NEG":
+						_, _ = w.WriteString(":-42\r\n")
+					case "ERRCMD":
+						_, _ = w.WriteString("-ERR synthetic\r\n")
+					default:
+						_, _ = w.WriteString("+OK\r\n")
+					}
+					if err := w.Flush(); err != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	ctx := context.Background()
+	c := NewRESPClient(ln.Addr().String(), "", "")
+	defer c.Close()
+
+	// Multiple commands must reuse ONE persistent connection.
+	for i := 0; i < 5; i++ {
+		if err := c.Ping(ctx); err != nil {
+			t.Fatalf("Ping %d: %v", i, err)
+		}
+	}
+	if v, err := c.Do(ctx, "BIG"); err != nil || v.str != largeVal {
+		t.Fatalf("BIG reply mismatch: len=%d err=%v", len(v.str), err)
+	}
+	if v, err := c.Do(ctx, "EMPTY"); err != nil || v.str != "" || v.isNull {
+		t.Fatalf("EMPTY reply mismatch: %+v err=%v", v, err)
+	}
+	if v, err := c.Do(ctx, "NULL"); err != nil || !v.isNull {
+		t.Fatalf("NULL reply mismatch: %+v err=%v", v, err)
+	}
+	if v, err := c.Do(ctx, "NEG"); err != nil || v.num != -42 {
+		t.Fatalf("NEG reply mismatch: %+v err=%v", v, err)
+	}
+	if _, err := c.Do(ctx, "ERRCMD"); err == nil || !strings.Contains(err.Error(), "synthetic") {
+		t.Fatalf("expected synthetic error, got %v", err)
+	}
+	// Connection should remain usable after a protocol error without redialing.
+	if err := c.Ping(ctx); err != nil {
+		t.Fatalf("Ping after protocol error: %v", err)
+	}
+
+	mu.Lock()
+	gotAccepts := accepts
+	conns := append([]net.Conn(nil), activeConns...)
+	mu.Unlock()
+	if gotAccepts != 1 {
+		t.Fatalf("expected exactly 1 persistent connection, got %d accepts", gotAccepts)
+	}
+
+	// Drop server side -> next Ping must transparently reconnect once.
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+	time.Sleep(15 * time.Millisecond)
+
+	if err := c.Ping(ctx); err != nil {
+		t.Fatalf("Ping after peer disconnect failed: %v", err)
+	}
+	mu.Lock()
+	gotAccepts = accepts
+	mu.Unlock()
+	if gotAccepts != 2 {
+		t.Fatalf("expected 2 accepts after single transparent reconnect, got %d", gotAccepts)
+	}
 }
