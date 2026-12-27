@@ -54,7 +54,6 @@ require (
 	golang.org/x/sys v0.47.0 // indirect
 	golang.org/x/tools v0.47.0 // indirect
 	gonum.org/v1/gonum v0.17.0 // indirect
-	google.golang.org/protobuf v1.36.12-0.20260120151049-f2248ac996af // indirect
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	lux.network/accel v1.3.4 // indirect
@@ -71,7 +70,7 @@ require (
 	lux.network/magnetar v1.4.2 // indirect
 	lux.network/math v1.5.6 // indirect
 	lux.network/mdns v0.2.2 // indirect
-	lux.network/metric v1.11.5 // indirect
+	lux.network/metric v1.11.6-0.20261227102854-8b26db7e9205 // indirect
 	lux.network/mlwe v0.3.1 // indirect
 	lux.network/mock v0.2.1 // indirect
 	lux.network/pulsar v1.9.8 // indirect
