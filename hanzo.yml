@@ -1,7 +1,7 @@
 # hanzoai/kv — Hanzo KV high-performance key/value server. C, built with make.
 #
 # Built and published as multi-arch (linux/amd64, linux/arm64) via
-# hanzoai/ci/.github/workflows/build.yml@v1 (called by .github/workflows/cicd.yml).
+# hanzoai/ci/.github/workflows/build.yml@v1 (called by .hanzo/workflows/cicd.yml).
 #
 # The test gate proves both the C server (including deps/) and the native ZAP
 # module (modules/zap/zap.so) compile cleanly on Linux.
@@ -16,6 +16,10 @@ test:
   - name: build
     run: |
       set -euo pipefail
+      git submodule status -- deps | grep -q '^ ' || {
+        echo "Expected the pinned hanzoai/kv-c checkout. Run git submodule update --init --recursive." >&2
+        exit 1
+      }
       command -v cc > /dev/null 2>&1 || {
         sudo apt-get update -qq
         sudo apt-get install -y -qq build-essential

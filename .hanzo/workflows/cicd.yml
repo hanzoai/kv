@@ -12,6 +12,8 @@ on:
 jobs:
   cicd:
     uses: hanzoai/ci/.github/workflows/build.yml@v1
+    with:
+      submodules: recursive
     permissions:
       contents: write
       packages: write

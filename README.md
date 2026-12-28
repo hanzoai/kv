@@ -56,6 +56,15 @@ Any RESP client also works out of the box.
 
 ### Build from Source
 
+The `deps` submodule pins Hanzo KV’s C libraries to a commit in
+`hanzoai/kv-c`. With Hanzo Factory access over ZT, run this from the
+repository root before building with Make, CMake, or Docker. Repeat after
+updating KV to a commit that changes the pin.
+
+```bash
+git submodule update --init --recursive
+```
+
 On Debian or Ubuntu, install `build-essential` for the compiler and Make,
 `tcl` for the test runner, and `procps` for the tests that use `ps`:
 

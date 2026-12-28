@@ -51,6 +51,12 @@ RUN make -j"$(nproc)" BUILD_TLS=yes OPTIMIZATION="-O2" PREFIX=/usr/local install
  && mkdir -p /usr/lib/kv/modules \
  && install -m 0755 modules/zap/zap.so /usr/lib/kv/modules/zap.so
 
+# Preserve each component's notice alongside its SPDX attribution.
+RUN set -e; for file in COPYING REUSE.toml LICENSES/*.txt deps/REUSE.toml \
+      deps/*/COPYING* deps/*/COPYRIGHT deps/*/LICENSE*; do \
+      install -D -m 0644 "$file" "/usr/share/licenses/kv/$file"; \
+    done
+
 FROM alpine:${ALPINE_VERSION}
 
 LABEL maintainer="dev@hanzo.ai"
@@ -66,6 +72,7 @@ RUN apk add --no-cache libssl3 libcrypto3 \
 # The whole directory, so the symlinks to kv-server arrive as symlinks.
 COPY --from=build /usr/local/bin/ /usr/local/bin/
 COPY --from=build /usr/lib/kv/modules/zap.so /usr/lib/kv/modules/zap.so
+COPY --from=build /usr/share/licenses/kv/ /usr/share/licenses/kv/
 
 # Native Quasar HA + strict Post-Quantum ZAP supervisor (zero Redis Sentinel).
 # Default container ENTRYPOINT remains `kvd`; HA pods invoke `kvha`.

@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.24)
 
+if (NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/CMakeLists.txt")
+    message(FATAL_ERROR "Missing Hanzo KV libraries. Run 'git submodule update --init --recursive' from the repository root.")
+endif ()
+
 # Must be done first
 if (APPLE)
     # Force clang compiler on macOS
