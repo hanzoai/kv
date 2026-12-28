@@ -1,4 +1,4 @@
 [submodule "deps"]
 	path = deps
-	url = git@git.hanzo.zt:hanzoai/kv-c.git
+	url = ../kv-c.git
 	ignore = untracked

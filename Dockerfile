@@ -51,12 +51,6 @@ RUN make -j"$(nproc)" BUILD_TLS=yes OPTIMIZATION="-O2" PREFIX=/usr/local install
  && mkdir -p /usr/lib/kv/modules \
  && install -m 0755 modules/zap/zap.so /usr/lib/kv/modules/zap.so
 
-# Preserve each component's notice alongside its SPDX attribution.
-RUN set -e; for file in COPYING REUSE.toml LICENSES/*.txt deps/REUSE.toml \
-      deps/*/COPYING* deps/*/COPYRIGHT deps/*/LICENSE*; do \
-      install -D -m 0644 "$file" "/usr/share/licenses/kv/$file"; \
-    done
-
 FROM alpine:${ALPINE_VERSION}
 
 LABEL maintainer="dev@hanzo.ai"
@@ -72,7 +66,18 @@ RUN apk add --no-cache libssl3 libcrypto3 \
 # The whole directory, so the symlinks to kv-server arrive as symlinks.
 COPY --from=build /usr/local/bin/ /usr/local/bin/
 COPY --from=build /usr/lib/kv/modules/zap.so /usr/lib/kv/modules/zap.so
-COPY --from=build /usr/share/licenses/kv/ /usr/share/licenses/kv/
+
+# Keep the pinned notices with their SPDX records and fail if one is missing.
+COPY --from=build /src/COPYING /src/REUSE.toml /usr/share/licenses/kv/
+COPY --from=build /src/LICENSES/ /usr/share/licenses/kv/LICENSES/
+COPY --from=build /src/deps/COPYING /src/deps/REUSE.toml /usr/share/licenses/kv/deps/
+COPY --from=build /src/deps/fpconv/LICENSE.txt /usr/share/licenses/kv/deps/fpconv/
+COPY --from=build /src/deps/gtest-parallel/LICENSE /usr/share/licenses/kv/deps/gtest-parallel/
+COPY --from=build /src/deps/hdr_histogram/COPYING.txt /src/deps/hdr_histogram/LICENSE.txt /usr/share/licenses/kv/deps/hdr_histogram/
+COPY --from=build /src/deps/jemalloc/COPYING /usr/share/licenses/kv/deps/jemalloc/
+COPY --from=build /src/deps/libvalkey/COPYING /usr/share/licenses/kv/deps/libvalkey/
+COPY --from=build /src/deps/lua/COPYRIGHT /usr/share/licenses/kv/deps/lua/
+COPY --from=build /src/deps/lz4/LICENSE /usr/share/licenses/kv/deps/lz4/
 
 # Native Quasar HA + strict Post-Quantum ZAP supervisor (zero Redis Sentinel).
 # Default container ENTRYPOINT remains `kvd`; HA pods invoke `kvha`.

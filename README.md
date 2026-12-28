@@ -56,10 +56,10 @@ Any RESP client also works out of the box.
 
 ### Build from Source
 
-The `deps` submodule pins Hanzo KV’s C libraries to a commit in
-`hanzoai/kv-c`. With Hanzo Factory access over ZT, run this from the
-repository root before building with Make, CMake, or Docker. Repeat after
-updating KV to a commit that changes the pin.
+The `deps` submodule pins the C libraries in `hanzoai/kv-c`. It uses the
+same host and organization as the KV checkout. From a Hanzo Factory clone
+of `git@git.hanzo.zt:hanzoai/kv.git`, run this before building with Make,
+CMake, or Docker. Repeat after updating KV to a commit that changes the pin.
 
 ```bash
 git submodule update --init --recursive
