@@ -3064,6 +3064,7 @@ extern hashtableType kvstoreChannelHashtableType;
 extern hashtableType sdsReplyHashtableType;
 extern dictType keylistDictType;
 extern list *modules;
+int VM_IsModuleNameBusy(const char *name);
 
 /*-----------------------------------------------------------------------------
  * Functions prototypes

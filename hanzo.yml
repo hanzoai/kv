@@ -20,11 +20,12 @@ test:
         echo "Expected the pinned hanzoai/kv-c checkout. Run git submodule update --init --recursive." >&2
         exit 1
       }
-      command -v cc > /dev/null 2>&1 || {
+      if ! command -v cc > /dev/null 2>&1 || ! pkg-config --exists openssl 2>/dev/null; then
         sudo apt-get update -qq
-        sudo apt-get install -y -qq build-essential
-      }
-      make -j"$(nproc)"
+        sudo apt-get install -y -qq build-essential libssl-dev pkg-config
+      fi
+      make -j"$(nproc)" BUILD_TLS=yes
       make -C modules/zap
+      make -C modules/zap test
       test -f modules/zap/zap.so
       ./src/kv-server --version

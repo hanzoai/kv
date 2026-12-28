@@ -3402,8 +3402,12 @@ void initListeners(void) {
     }
 
     if (listen_fds == 0) {
-        serverLog(LL_WARNING, "Configured to not listen anywhere, exiting.");
-        exit(1);
+        if (VM_IsModuleNameBusy("zap")) {
+            serverLog(LL_NOTICE, "RESP ports disabled (port 0); serving exclusively via native ZAP module.");
+        } else {
+            serverLog(LL_WARNING, "Configured to not listen anywhere, exiting.");
+            exit(1);
+        }
     }
 }
 

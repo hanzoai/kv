@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,14 @@ import (
 
 func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	if len(os.Args) > 1 && os.Args[1] == "--zap-gateway" {
+		if err := runStandaloneZAPGateway(logger); err != nil {
+			logger.Error("standalone PQ ZAP gateway error", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	cfg, err := LoadConfigFromEnv(os.Getenv, os.Environ())
 	if err != nil {
@@ -117,13 +126,26 @@ func main() {
 			logger.Error("PQ ZAP TLS configuration error", "err", err)
 			os.Exit(1)
 		}
+		var backendTLS *tls.Config
+		if cfg.ZAPTLSCA != "" && cfg.ZAPTLSCert != "" && cfg.ZAPTLSKey != "" {
+			sn := cfg.TLSServerName
+			if sn == "" {
+				sn = "localhost"
+			}
+			backendTLS, err = LoadClientTLSConfig(cfg.ZAPTLSCA, cfg.ZAPTLSCert, cfg.ZAPTLSKey, sn, false)
+			if err != nil {
+				logger.Error("PQ ZAP backend TLS configuration error", "err", err)
+				os.Exit(1)
+			}
+		}
 		zapGW, err = NewPQZAPGateway(PQZAPConfig{
-			ListenAddr:      cfg.ZAPPQListen,
-			BackendAddr:     cfg.ZAPBackendAddr,
-			TLSConfig:       zapTLS,
-			FenceWrites:     cfg.ZAPFenceWrites,
-			WriteAuthorized: func() bool { return sup.Status().WriteAuthorized },
-			Logger:          logger,
+			ListenAddr:       cfg.ZAPPQListen,
+			BackendAddr:      cfg.ZAPBackendAddr,
+			TLSConfig:        zapTLS,
+			BackendTLSConfig: backendTLS,
+			FenceWrites:      cfg.ZAPFenceWrites,
+			WriteAuthorized:  func() bool { return sup.Status().WriteAuthorized },
+			Logger:           logger,
 		})
 		if err != nil {
 			logger.Error("failed to start PQ ZAP gateway", "err", err)
@@ -404,4 +426,81 @@ func resolveKVBin(names ...string) string {
 		}
 	}
 	return names[0]
+}
+
+func firstEnvValue(keys ...string) string {
+	for _, k := range keys {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// runStandaloneZAPGateway runs a Pure-PQ mTLS 1.3 gateway (:9653) fronting
+// local kvd's native OpenSSL Pure-PQ mTLS 1.3 zap.so (127.0.0.1:9654).
+// Both hops enforce Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA-65, zero plaintext).
+// Using Go 1.27's TLS 1.3 listener on :9653 guarantees seamless interop with
+// Go 1.27 clients running default tlsauth=all (Go issue #84037) as well as
+// OpenSSL 3.5+/4.x and Rust Pure-PQ clients.
+func runStandaloneZAPGateway(logger *slog.Logger) error {
+	listenAddr := firstEnvValue("KV_ZAP_PQ_LISTEN")
+	if listenAddr == "" {
+		port := firstEnvValue("KV_ZAP_PORT")
+		if port == "" {
+			port = "9653"
+		}
+		bind := firstEnvValue("KV_ZAP_BIND")
+		listenAddr = bind + ":" + port
+	}
+	backendAddr := firstEnvValue("KV_ZAP_BACKEND_ADDR")
+	if backendAddr == "" {
+		backendAddr = "127.0.0.1:9654"
+	}
+
+	tlsDir := firstEnvValue("HANZO_PQ_TLS_DIR")
+	if tlsDir == "" {
+		tlsDir = "/etc/hanzo/pq-zap-tls"
+	}
+	caFile := firstEnvValue("ZAP_TLS_CA", "KV_ZAP_TLS_CA", "HANZO_ZAP_TLS_CA")
+	if caFile == "" {
+		caFile = tlsDir + "/ca.crt"
+	}
+	certFile := firstEnvValue("ZAP_TLS_CERT", "KV_ZAP_TLS_CERT", "HANZO_ZAP_TLS_CERT")
+	if certFile == "" {
+		certFile = tlsDir + "/tls.crt"
+	}
+	keyFile := firstEnvValue("ZAP_TLS_KEY", "KV_ZAP_TLS_KEY", "HANZO_ZAP_TLS_KEY")
+	if keyFile == "" {
+		keyFile = tlsDir + "/tls.key"
+	}
+	backendServerName := firstEnvValue("KV_ZAP_BACKEND_SERVER_NAME", "HANZO_ZAP_TLS_SERVER_NAME")
+	if backendServerName == "" {
+		backendServerName = "localhost"
+	}
+
+	srvTLS, _, err := loadServerTLSConfig(certFile, keyFile, caFile)
+	if err != nil {
+		return fmt.Errorf("server TLS: %w", err)
+	}
+	backendTLS, err := LoadClientTLSConfig(caFile, certFile, keyFile, backendServerName, false)
+	if err != nil {
+		return fmt.Errorf("backend TLS: %w", err)
+	}
+
+	gw, err := NewPQZAPGateway(PQZAPConfig{
+		ListenAddr:       listenAddr,
+		BackendAddr:      backendAddr,
+		TLSConfig:        srvTLS,
+		BackendTLSConfig: backendTLS,
+		Logger:           logger,
+	})
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	defer func() { _ = gw.Close() }()
+	return gw.Serve(ctx)
 }

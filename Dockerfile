@@ -80,16 +80,18 @@ COPY --from=build /src/deps/lua/COPYRIGHT /usr/share/licenses/kv/deps/lua/
 COPY --from=build /src/deps/lz4/LICENSE /usr/share/licenses/kv/deps/lz4/
 
 # Native Quasar HA + strict Post-Quantum ZAP supervisor (zero Redis Sentinel).
-# Default container ENTRYPOINT remains `kvd`; HA pods invoke `kvha`.
+# Default container ENTRYPOINT is kv-entrypoint.sh (wraps `kvd` with Pure-PQ
+# ZAP module auto-load and KV_ZAP_ONLY=true --port 0 support); HA pods invoke `kvha`.
 COPY --from=kvha-builder /out/hanzo-kv-ha /usr/local/bin/hanzo-kv-ha
 COPY kvha.sh /usr/local/bin/kvha
+COPY kv-entrypoint.sh /usr/local/bin/kv-entrypoint.sh
 
 # `kv` is the interactive client, so `docker exec -it <c> kv` opens a shell.
 # `kvd` is the daemon, matching luxd / hanzod / zood — the fleet names a
 # long-running server <thing>d, and kv-server was the one that did not. The
 # original name stays as a symlink so the in-image symlinks that already point
 # at it (kv-sentinel, kv-check-aof, kv-check-rdb) keep resolving.
-RUN chmod +x /usr/local/bin/hanzo-kv-ha /usr/local/bin/kvha \
+RUN chmod +x /usr/local/bin/hanzo-kv-ha /usr/local/bin/kvha /usr/local/bin/kv-entrypoint.sh \
  && ln -sf /usr/local/bin/kv-cli /usr/local/bin/kv \
  && ln -sf /usr/local/bin/kv-server /usr/local/bin/kvd \
  && ln -sf /usr/local/bin/kv-server /usr/local/bin/hanzo-kv
@@ -100,7 +102,7 @@ VOLUME /data
 EXPOSE 6379 8008 9653
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
-    CMD kv ping | grep -q PONG || exit 1
+    CMD sh -c 'if [ "${KV_ZAP_ONLY:-}" = "true" ] || [ "${KV_ZAP_ONLY:-}" = "1" ]; then nc -z 127.0.0.1 "${KV_ZAP_PORT:-9653}"; else kv ping | grep -q PONG; fi' || exit 1
 
-ENTRYPOINT ["kvd"]
-CMD ["--bind", "0.0.0.0", "--dir", "/data", "--maxmemory-policy", "allkeys-lru", "--protected-mode", "no", "--loadmodule", "/usr/lib/kv/modules/zap.so"]
+ENTRYPOINT ["/usr/local/bin/kv-entrypoint.sh"]
+CMD ["--bind", "0.0.0.0", "--dir", "/data", "--maxmemory-policy", "allkeys-lru", "--protected-mode", "no"]

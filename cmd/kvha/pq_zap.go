@@ -59,6 +59,7 @@ type PQZAPConfig struct {
 	ListenAddr       string
 	BackendAddr      string
 	TLSConfig        *tls.Config
+	BackendTLSConfig *tls.Config
 	FenceWrites      bool
 	WriteAuthorized  func() bool
 	DialTimeout      time.Duration
@@ -227,7 +228,16 @@ func (g *PQZAPGateway) handleConn(ctx context.Context, conn net.Conn) {
 	}
 
 	dialer := net.Dialer{Timeout: g.cfg.DialTimeout}
-	backend, err := dialer.DialContext(ctx, "tcp", g.cfg.BackendAddr)
+	var (
+		backend net.Conn
+		err     error
+	)
+	if g.cfg.BackendTLSConfig != nil {
+		tlsDialer := &tls.Dialer{NetDialer: &dialer, Config: g.cfg.BackendTLSConfig}
+		backend, err = tlsDialer.DialContext(ctx, "tcp", g.cfg.BackendAddr)
+	} else {
+		backend, err = dialer.DialContext(ctx, "tcp", g.cfg.BackendAddr)
+	}
 	if err != nil {
 		g.logger.Warn("PQ ZAP backend dial failed",
 			"backend", g.cfg.BackendAddr,

@@ -1,57 +1,83 @@
 /*
- * zap_module.c — ZAP binary protocol module for hanzo/kv.
+ * zap_module.c — Native Pure-PQ mTLS 1.3 binary ZAP module for hanzo/kv.
  *
- * Adds native ZAP support to hanzo/kv. Listens on port 9653 for ZAP
- * binary connections and translates to KV commands.
+ * Listens on port 9653 (configurable) exclusively over Pure-PQ mTLS 1.3
+ * (TLS 1.3 + FIPS 203 ML-KEM-1024 + FIPS 204 ML-DSA mutual authentication)
+ * and speaks pure binary ZAP v1 KV framing (ZAP_MSG_KV_BIN = 302) with zero
+ * plaintext TCP, zero HTTP, and zero JSON anywhere on the wire.
  *
- * Load with: MODULE LOAD /path/to/zap.so [PORT 9653 | --port 9653 | --port=9653] [BIND 127.0.0.1 | --bind 127.0.0.1 | --bind=127.0.0.1]
- * Or configure via KV_ZAP_PORT (default: 9653) and KV_ZAP_BIND (default: 0.0.0.0).
+ * Fail-closed guarantees:
+ *   - Refuses to start without valid TLS CA, certificate, and private key.
+ *   - Pins TLS 1.3 exclusively (min = max = TLS1_3_VERSION) with no tickets.
+ *   - Pins PQ KEM group to MLKEM1024 (strict default / HANZO_ZAP_REQUIRE_PQ=true)
+ *     or MLKEM1024:X25519MLKEM768 (only when pure-PQ explicitly disabled).
+ *   - Enforces mutual TLS (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT).
+ *   - Verifies server & peer certificate chains use FIPS 204 ML-DSA in Pure-PQ mode.
+ *   - Verifies post-handshake negotiated KEM group on every connection.
+ *   - Rejects plaintext TCP, RESP, HTTP, and JSON frames immediately.
+ *   - Heap-allocates connection buffers so every stack frame stays < 8 KiB
+ *     (safe on Alpine/musl 128 KiB default pthread stacks).
+ *   - Acquires ValkeyModule_ThreadSafeContextLock around every KV call and
+ *     passes '!' to replicate writes to AOF and replicas.
  */
 #define _POSIX_C_SOURCE 200809L
 
 #include "valkeymodule.h"
 #include "zap_protocol.h"
 
-#include <pthread.h>
-#include <sys/socket.h>
-#include <sys/time.h>
+#include <arpa/inet.h>
+#include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <arpa/inet.h>
-#include <unistd.h>
-#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <stdlib.h>
-#include <stdio.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
 
-#define ZAP_BUF_SIZE          65536
-#define ZAP_RX_BUF_SIZE       (ZAP_BUF_SIZE + 4096)
-#define ZAP_RESP_BUF_SIZE     (4 + ZAP_HEADER_SIZE + 20 + ZAP_BUF_SIZE + 8)
-#define ZAP_THREAD_STACK_SIZE (512 * 1024)
-#define ZAP_IO_TIMEOUT_SEC    30
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/objects.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
 
-#ifdef MSG_NOSIGNAL
-#define ZAP_SEND_FLAGS MSG_NOSIGNAL
-#else
-#define ZAP_SEND_FLAGS 0
-#endif
+#define ZAP_DEFAULT_PORT            9653
+#define ZAP_DEFAULT_TLS_DIR         "/etc/hanzo/pq-zap-tls"
+#define ZAP_MAX_CONNS               1024
+#define ZAP_HANDSHAKE_TIMEOUT_SEC   5
+#define ZAP_IDLE_TIMEOUT_SEC        300
+#define ZAP_THREAD_STACK_SIZE       (512 * 1024)
+#define ZAP_CONN_SCRATCH_SIZE       65536u
+#define ZAP_MAX_CMD_LEN             64u
+#define ZAP_MAX_RECURSION_DEPTH     32
 
-typedef struct {
-    uint8_t rx_buf[ZAP_RX_BUF_SIZE];
-    size_t  rx_pos;
-    size_t  rx_end;
-    char    unesc_buf[ZAP_BUF_SIZE];
-    char    result_buf[ZAP_BUF_SIZE];
-    uint8_t resp_buf[ZAP_RESP_BUF_SIZE];
-} ZapScratch;
+static int zap_port = ZAP_DEFAULT_PORT;
+static char zap_bind[64] = "0.0.0.0";
+static char zap_tls_ca[PATH_MAX] = "";
+static char zap_tls_cert[PATH_MAX] = "";
+static char zap_tls_key[PATH_MAX] = "";
+static int zap_pure_pq = 1;
 
-static int zap_port = 9653;
-static char zap_bind[64] = "127.0.0.1";
 static volatile int zap_running = 0;
 static int zap_thread_started = 0;
 static pthread_t zap_thread;
 static int zap_server_fd = -1;
+static SSL_CTX *zap_ssl_ctx = NULL;
+
+static pthread_mutex_t zap_conn_mu = PTHREAD_MUTEX_INITIALIZER;
+static int zap_active_conns = 0;
+
+/* --------------------------------------------------------------------------
+ * Helpers: parsing, env lookup, dynamic byte buffer
+ * -------------------------------------------------------------------------- */
 
 static int parse_port(const char *s, int *out_port) {
     if (!s || *s == '\0') return 0;
@@ -64,633 +90,851 @@ static int parse_port(const char *s, int *out_port) {
     return 1;
 }
 
-/* Send buffer completely, retrying on EINTR. */
-
-static int write_all(int fd, const uint8_t *buf, size_t n) {
-    size_t sent = 0;
-    while (sent < n) {
-        ssize_t w = send(fd, buf + sent, n - sent, ZAP_SEND_FLAGS);
-        if (w > 0) {
-            sent += (size_t)w;
-        } else if (w < 0 && errno == EINTR) {
-            continue;
-        } else {
-            return -1;
-        }
+static int parse_bool_str(const char *s, int *out_val) {
+    if (!s || *s == '\0') return 0;
+    if (strcasecmp(s, "1") == 0 || strcasecmp(s, "true") == 0 ||
+        strcasecmp(s, "yes") == 0 || strcasecmp(s, "on") == 0) {
+        *out_val = 1;
+        return 1;
+    }
+    if (strcasecmp(s, "0") == 0 || strcasecmp(s, "false") == 0 ||
+        strcasecmp(s, "no") == 0 || strcasecmp(s, "off") == 0) {
+        *out_val = 0;
+        return 1;
     }
     return 0;
 }
 
-/* Ensure at least `need` unread bytes are buffered in scratch->rx_buf.
- * Returns 1 if available, 0 on clean EOF with 0 buffered bytes, -1 on error/truncated EOF. */
-static int rx_ensure(int fd, ZapScratch *s, size_t need, bool allow_clean_eof) {
-    if (s->rx_end - s->rx_pos >= need)
-        return 1;
-
-    size_t avail = s->rx_end - s->rx_pos;
-    if (s->rx_pos > 0) {
-        if (avail == 0) {
-            s->rx_pos = 0;
-            s->rx_end = 0;
-        } else if (ZAP_RX_BUF_SIZE - s->rx_pos < need) {
-            memmove(s->rx_buf, s->rx_buf + s->rx_pos, avail);
-            s->rx_pos = 0;
-            s->rx_end = avail;
-        }
-    }
-
-    while (s->rx_end - s->rx_pos < need) {
-        ssize_t r = recv(fd, s->rx_buf + s->rx_end, ZAP_RX_BUF_SIZE - s->rx_end, 0);
-        if (r > 0) {
-            s->rx_end += (size_t)r;
-        } else if (r == 0) {
-            return (s->rx_end == s->rx_pos && allow_clean_eof) ? 0 : -1;
-        } else {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-    }
-    return 1;
-}
-
-/*
- * Read one complete ZAP frame using the connection's buffered reader
- * (supporting both canonical 4-byte BE length-prefixed frames [u32be len][ZAP\0 ...]
- * and legacy unframed [ZAP\0 ...] frames) with zero per-frame copies.
- * Returns 1 on success, 0 on clean EOF before frame start, -1 on malformed/error.
- */
-static int read_zap_frame_buffered(int fd, ZapScratch *s,
-                                   const uint8_t **out_ptr, size_t *out_len,
-                                   bool *out_framed) {
-    int rc = rx_ensure(fd, s, 4, true);
-    if (rc <= 0) return rc;
-
-    const uint8_t *lead = s->rx_buf + s->rx_pos;
-    if (memcmp(lead, ZAP_MAGIC, ZAP_MAGIC_LEN) == 0) {
-        /* Legacy unframed ZAP frame: header size field defines total bytes. */
-        if (rx_ensure(fd, s, ZAP_HEADER_SIZE, false) != 1)
-            return -1;
-        uint32_t total = zap_read_u32(s->rx_buf + s->rx_pos + 12);
-        if (total < ZAP_HEADER_SIZE || total > ZAP_BUF_SIZE)
-            return -1;
-        if (rx_ensure(fd, s, total, false) != 1)
-            return -1;
-        *out_framed = false;
-        *out_ptr = s->rx_buf + s->rx_pos;
-        *out_len = total;
-        s->rx_pos += total;
-        return 1;
-    }
-
-    /* Canonical 4-byte big-endian length-prefixed ZAP frame. */
-    uint32_t frame_len = zap_read_u32be(lead);
-    if (frame_len < ZAP_HEADER_SIZE || frame_len > ZAP_BUF_SIZE)
-        return -1;
-    s->rx_pos += 4;
-    if (rx_ensure(fd, s, frame_len, false) != 1)
-        return -1;
-    *out_framed = true;
-    *out_ptr = s->rx_buf + s->rx_pos;
-    *out_len = frame_len;
-    s->rx_pos += frame_len;
-    return 1;
-}
-
-/* Send ZAP response in a single syscall using scratch->resp_buf (zero malloc/calloc/free). */
-static int send_zap_response(int client_fd, uint32_t status, const char *body,
-                             size_t body_len, bool framed, ZapScratch *scratch) {
-    size_t prefix = framed ? 4 : 0;
-    uint32_t resp_size = zap_write_response(scratch->resp_buf + prefix,
-                                            ZAP_RESP_BUF_SIZE - prefix,
-                                            status, (const uint8_t *)body,
-                                            (uint32_t)body_len);
-    if (resp_size == 0) return -1;
-
-    if (framed)
-        zap_write_u32be(scratch->resp_buf, resp_size);
-
-    return write_all(client_fd, scratch->resp_buf, prefix + resp_size);
-}
-
-/* Format prefix + JSON-escaped string + suffix into dst without truncation overflow.
- * Fast-paths contiguous safe ASCII runs with bulk memcpy. */
-static size_t json_format_wrapped(char *dst, size_t dst_cap, const char *prefix,
-                                  const char *src, size_t src_len, const char *suffix) {
-    size_t plen = strlen(prefix);
-    size_t slen = strlen(suffix);
-    if (dst_cap <= plen + slen + 1) {
-        if (dst_cap > 0) dst[0] = '\0';
-        return 0;
-    }
-    size_t pos = 0;
-    memcpy(dst, prefix, plen);
-    pos += plen;
-    size_t limit = dst_cap - slen - 1;
-
-    size_t i = 0;
-    while (i < src_len && pos < limit) {
-        size_t run_start = i;
-        while (i < src_len) {
-            unsigned char c = (unsigned char)src[i];
-            if (c < 0x20 || c == '"' || c == '\\') break;
-            i++;
-        }
-        size_t run_len = i - run_start;
-        if (run_len > 0) {
-            size_t avail = limit - pos;
-            if (run_len > avail) {
-                memcpy(dst + pos, src + run_start, avail);
-                pos += avail;
-                break;
-            }
-            memcpy(dst + pos, src + run_start, run_len);
-            pos += run_len;
-        }
-        if (i >= src_len) break;
-
-        unsigned char c = (unsigned char)src[i++];
-        if (c == '"' || c == '\\') {
-            if (pos + 2 > limit) break;
-            dst[pos++] = '\\';
-            dst[pos++] = (char)c;
-        } else if (c == '\n') {
-            if (pos + 2 > limit) break;
-            dst[pos++] = '\\';
-            dst[pos++] = 'n';
-        } else if (c == '\r') {
-            if (pos + 2 > limit) break;
-            dst[pos++] = '\\';
-            dst[pos++] = 'r';
-        } else if (c == '\t') {
-            if (pos + 2 > limit) break;
-            dst[pos++] = '\\';
-            dst[pos++] = 't';
-        } else if (c == '\b') {
-            if (pos + 2 > limit) break;
-            dst[pos++] = '\\';
-            dst[pos++] = 'b';
-        } else if (c == '\f') {
-            if (pos + 2 > limit) break;
-            dst[pos++] = '\\';
-            dst[pos++] = 'f';
-        } else {
-            if (pos + 6 > limit) break;
-            pos += (size_t)snprintf(dst + pos, limit - pos + 1, "\\u%04x", (unsigned int)c);
-        }
-    }
-
-    memcpy(dst + pos, suffix, slen);
-    pos += slen;
-    dst[pos] = '\0';
-    return pos;
-}
-
-static size_t json_unescape_into(const char *start, const char *end,
-                                 char *dst, size_t dst_cap) {
-    size_t raw_len = (size_t)(end - start);
-    size_t j = 0;
-    for (size_t i = 0; i < raw_len && j < dst_cap; i++) {
-        if (start[i] == '\\' && i + 1 < raw_len) {
-            char next = start[++i];
-            switch (next) {
-                case '"':  dst[j++] = '"';  break;
-                case '\\': dst[j++] = '\\'; break;
-                case '/':  dst[j++] = '/';  break;
-                case 'b':  dst[j++] = '\b'; break;
-                case 'f':  dst[j++] = '\f'; break;
-                case 'n':  dst[j++] = '\n'; break;
-                case 'r':  dst[j++] = '\r'; break;
-                case 't':  dst[j++] = '\t'; break;
-                default:   dst[j++] = next; break;
-            }
-        } else {
-            dst[j++] = start[i];
-        }
-    }
-    return j;
-}
-
-/* Locate `"key":` inside [json, json+json_len) without NUL-termination or heap allocation.
- * Returns pointer immediately after the ':' (with trailing whitespace skipped), or NULL. */
-static const char *json_find_key_value(const char *json, size_t json_len,
-                                       const char *quoted_key, size_t qk_len) {
-    const char *p = json;
-    const char *end = json + json_len;
-    while (p + qk_len < end) {
-        const char *hit = memchr(p, '"', (size_t)(end - p));
-        if (!hit || hit + qk_len > end) return NULL;
-        if (memcmp(hit, quoted_key, qk_len) == 0) {
-            const char *q = hit + qk_len;
-            while (q < end && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r'))
-                q++;
-            if (q < end && *q == ':') {
-                q++;
-                while (q < end && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r'))
-                    q++;
-                return q;
-            }
-        }
-        p = hit + 1;
-    }
+static const char *first_env(const char *a, const char *b, const char *c) {
+    const char *v;
+    if (a && (v = getenv(a)) && v[0] != '\0') return v;
+    if (b && (v = getenv(b)) && v[0] != '\0') return v;
+    if (c && (v = getenv(c)) && v[0] != '\0') return v;
     return NULL;
 }
 
-/*
- * Zero-alloc JSON string field extractor.
- * When the string contains no backslash escapes, sets *out_ptr directly into json (zero copy).
- * Otherwise unescapes into [unesc_buf + *unesc_used, unesc_buf + unesc_cap).
- * Returns true if key was found with a valid string value.
- */
-static bool json_extract_slice(const char *json, size_t json_len,
-                               const char *quoted_key, size_t qk_len,
-                               char *unesc_buf, size_t unesc_cap, size_t *unesc_used,
-                               const char **out_ptr, size_t *out_len) {
-    const char *end = json + json_len;
-    const char *p = json_find_key_value(json, json_len, quoted_key, qk_len);
-    if (!p || p >= end || *p != '"')
-        return false;
-    p++; /* skip opening quote */
+static void format_openssl_error(char *buf, size_t buflen) {
+    unsigned long err = ERR_get_error();
+    if (err == 0) {
+        snprintf(buf, buflen, "unknown OpenSSL error");
+        return;
+    }
+    ERR_error_string_n(err, buf, buflen);
+}
 
-    const char *start = p;
-    bool has_escape = false;
-    while (p < end) {
-        if (*p == '\\') {
-            has_escape = true;
-            if (p + 1 < end) p += 2;
-            else return false;
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+} zap_buf_t;
+
+static void zap_buf_init(zap_buf_t *b) {
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void zap_buf_free(zap_buf_t *b) {
+    free(b->data);
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static int zap_buf_reserve(zap_buf_t *b, size_t extra) {
+    if (extra > ZAP_MAX_FRAME || b->len > ZAP_MAX_FRAME - extra)
+        return 0;
+    size_t need = b->len + extra;
+    if (need <= b->cap) return 1;
+    size_t new_cap = b->cap ? b->cap : 256;
+    while (new_cap < need) {
+        if (new_cap > ZAP_MAX_FRAME / 2) {
+            new_cap = ZAP_MAX_FRAME;
+            break;
+        }
+        new_cap *= 2;
+    }
+    if (new_cap < need) return 0;
+    uint8_t *p = (uint8_t *)realloc(b->data, new_cap);
+    if (!p) return 0;
+    b->data = p;
+    b->cap = new_cap;
+    return 1;
+}
+
+static int zap_buf_push_u8(zap_buf_t *b, uint8_t v) {
+    if (!zap_buf_reserve(b, 1)) return 0;
+    b->data[b->len++] = v;
+    return 1;
+}
+
+static int zap_buf_push_u32(zap_buf_t *b, uint32_t v) {
+    if (!zap_buf_reserve(b, 4)) return 0;
+    zap_write_u32(b->data + b->len, v);
+    b->len += 4;
+    return 1;
+}
+
+static int zap_buf_push_u64(zap_buf_t *b, uint64_t v) {
+    if (!zap_buf_reserve(b, 8)) return 0;
+    zap_write_u64(b->data + b->len, v);
+    b->len += 8;
+    return 1;
+}
+
+static int zap_buf_push_bytes(zap_buf_t *b, const void *src, size_t n) {
+    if (n == 0) return 1;
+    if (!zap_buf_reserve(b, n)) return 0;
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+    return 1;
+}
+
+static int zap_tlv_error(zap_buf_t *b, const char *msg, size_t len) {
+    if (len > UINT32_MAX) return 0;
+    return zap_buf_push_u8(b, ZAP_VAL_ERROR) &&
+           zap_buf_push_u32(b, (uint32_t)len) &&
+           zap_buf_push_bytes(b, msg, len);
+}
+
+/* --------------------------------------------------------------------------
+ * Pure-PQ mTLS 1.3 verification helpers (FIPS 203 ML-KEM-1024 + FIPS 204 ML-DSA)
+ * -------------------------------------------------------------------------- */
+
+static int is_mldsa_alg_name(const char *name) {
+    if (!name) return 0;
+    return strcasecmp(name, "ML-DSA-44") == 0 ||
+           strcasecmp(name, "ML-DSA-65") == 0 ||
+           strcasecmp(name, "ML-DSA-87") == 0 ||
+           strcasecmp(name, "MLDSA44") == 0 ||
+           strcasecmp(name, "MLDSA65") == 0 ||
+           strcasecmp(name, "MLDSA87") == 0 ||
+           strcasecmp(name, "id-ml-dsa-44") == 0 ||
+           strcasecmp(name, "id-ml-dsa-65") == 0 ||
+           strcasecmp(name, "id-ml-dsa-87") == 0;
+}
+
+static int is_mldsa_cert(X509 *cert) {
+    if (!cert) return 0;
+
+    EVP_PKEY *pk = X509_get0_pubkey(cert);
+    if (!pk) return 0;
+
+    int key_ok = 0;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    if (EVP_PKEY_is_a(pk, "ML-DSA-44") ||
+        EVP_PKEY_is_a(pk, "ML-DSA-65") ||
+        EVP_PKEY_is_a(pk, "ML-DSA-87")) {
+        key_ok = 1;
+    }
+#endif
+    if (!key_ok) return 0;
+
+    int sig_nid = X509_get_signature_nid(cert);
+    if (sig_nid == NID_undef) return 0;
+    const char *sn = OBJ_nid2sn(sig_nid);
+    const char *ln = OBJ_nid2ln(sig_nid);
+    if (!is_mldsa_alg_name(sn) && !is_mldsa_alg_name(ln)) {
+        return 0;
+    }
+    return 1;
+}
+
+static int verify_pem_file_all_mldsa(const char *path, ValkeyModuleCtx *ctx, const char *label) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        ValkeyModule_Log(ctx, "warning", "zap: failed to open %s '%s': %s", label, path, strerror(errno));
+        return 0;
+    }
+    int count = 0;
+    int ok = 1;
+    for (;;) {
+        X509 *cert = PEM_read_X509(fp, NULL, NULL, NULL);
+        if (!cert) break;
+        count++;
+        if (!is_mldsa_cert(cert)) {
+            int sig_nid = X509_get_signature_nid(cert);
+            ValkeyModule_Log(ctx, "warning",
+                "zap: %s '%s' cert[%d] is not FIPS 204 ML-DSA (sig=%s) — fail-closed",
+                label, path, count - 1, OBJ_nid2ln(sig_nid) ? OBJ_nid2ln(sig_nid) : "unknown");
+            ok = 0;
+        }
+        X509_free(cert);
+        if (!ok) break;
+    }
+    ERR_clear_error();
+    fclose(fp);
+    if (count == 0) {
+        ValkeyModule_Log(ctx, "warning", "zap: no certificates found in %s '%s'", label, path);
+        return 0;
+    }
+    return ok;
+}
+
+static int is_allowed_pq_group(const char *gname, int pure_pq) {
+    if (!gname) return 0;
+    if (strcasecmp(gname, "MLKEM1024") == 0 ||
+        strcasecmp(gname, "ML-KEM-1024") == 0 ||
+        strcasecmp(gname, "id-alg-ml-kem-1024") == 0) {
+        return 1;
+    }
+    if (!pure_pq && strcasecmp(gname, "X25519MLKEM768") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static int verify_accepted_pq_mtls(SSL *ssl, int pure_pq) {
+    if (SSL_version(ssl) != TLS1_3_VERSION) {
+        return 0;
+    }
+
+    int gid = (int)SSL_get_negotiated_group(ssl);
+    const char *gname = NULL;
+#if OPENSSL_VERSION_NUMBER >= 0x30200000L
+    gname = SSL_group_to_name(ssl, gid);
+#endif
+    if (!gname && gid != NID_undef) {
+        gname = OBJ_nid2sn(gid);
+    }
+    if (!is_allowed_pq_group(gname, pure_pq)) {
+        return 0;
+    }
+
+    if (SSL_get_verify_result(ssl) != X509_V_OK) {
+        return 0;
+    }
+
+    X509 *peer = SSL_get1_peer_certificate(ssl);
+    if (!peer) {
+        return 0;
+    }
+
+    int ok = 1;
+    if (pure_pq) {
+        if (!is_mldsa_cert(peer)) {
+            ok = 0;
+        } else {
+            STACK_OF(X509) *chain = SSL_get0_verified_chain(ssl);
+            if (!chain || sk_X509_num(chain) <= 0) {
+                ok = 0;
+            } else {
+                int n = sk_X509_num(chain);
+                for (int i = 0; i < n; i++) {
+                    if (!is_mldsa_cert(sk_X509_value(chain, i))) {
+                        ok = 0;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    X509_free(peer);
+    return ok;
+}
+
+static SSL_CTX *init_pq_ssl_ctx(ValkeyModuleCtx *ctx) {
+    char errbuf[256];
+    const SSL_METHOD *method = TLS_server_method();
+    SSL_CTX *ssl_ctx = SSL_CTX_new(method);
+    if (!ssl_ctx) {
+        format_openssl_error(errbuf, sizeof(errbuf));
+        ValkeyModule_Log(ctx, "warning", "zap: SSL_CTX_new failed: %s", errbuf);
+        return NULL;
+    }
+
+    /* Strict TLS 1.3 only, no session tickets (fresh PQ KEM + peer cert every handshake). */
+    if (SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_3_VERSION) != 1 ||
+        SSL_CTX_set_max_proto_version(ssl_ctx, TLS1_3_VERSION) != 1) {
+        format_openssl_error(errbuf, sizeof(errbuf));
+        ValkeyModule_Log(ctx, "warning", "zap: failed to pin TLS 1.3: %s", errbuf);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
+    }
+    SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_TICKET);
+
+    /* Pin KEM groups strictly to PQ (fail closed if OpenSSL < 3.5 lacks MLKEM1024). */
+    const char *groups = zap_pure_pq ? "MLKEM1024" : "MLKEM1024:X25519MLKEM768";
+    if (SSL_CTX_set1_groups_list(ssl_ctx, groups) != 1) {
+        format_openssl_error(errbuf, sizeof(errbuf));
+        ValkeyModule_Log(ctx, "warning",
+            "zap: SSL_CTX_set1_groups_list('%s') failed (requires OpenSSL 3.5+ with native MLKEM1024): %s",
+            groups, errbuf);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
+    }
+
+    if (zap_pure_pq) {
+        if (SSL_CTX_set1_sigalgs_list(ssl_ctx, "mldsa65:mldsa87:mldsa44") != 1 ||
+            SSL_CTX_set1_client_sigalgs_list(ssl_ctx, "mldsa65:mldsa87:mldsa44") != 1) {
+            format_openssl_error(errbuf, sizeof(errbuf));
+            ValkeyModule_Log(ctx, "warning",
+                "zap: SSL_CTX_set1_sigalgs_list('mldsa65:mldsa87:mldsa44') failed: %s", errbuf);
+            SSL_CTX_free(ssl_ctx);
+            return NULL;
+        }
+        if (!verify_pem_file_all_mldsa(zap_tls_cert, ctx, "server cert") ||
+            !verify_pem_file_all_mldsa(zap_tls_ca, ctx, "client CA")) {
+            SSL_CTX_free(ssl_ctx);
+            return NULL;
+        }
+    }
+
+    if (SSL_CTX_use_certificate_chain_file(ssl_ctx, zap_tls_cert) != 1) {
+        format_openssl_error(errbuf, sizeof(errbuf));
+        ValkeyModule_Log(ctx, "warning", "zap: failed to load server cert '%s': %s", zap_tls_cert, errbuf);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
+    }
+    if (SSL_CTX_use_PrivateKey_file(ssl_ctx, zap_tls_key, SSL_FILETYPE_PEM) != 1) {
+        format_openssl_error(errbuf, sizeof(errbuf));
+        ValkeyModule_Log(ctx, "warning", "zap: failed to load server key '%s': %s", zap_tls_key, errbuf);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
+    }
+    if (SSL_CTX_check_private_key(ssl_ctx) != 1) {
+        format_openssl_error(errbuf, sizeof(errbuf));
+        ValkeyModule_Log(ctx, "warning", "zap: server cert/key mismatch: %s", errbuf);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
+    }
+
+    /* Mutual TLS: require and verify client certificate against CA bundle. */
+    if (SSL_CTX_load_verify_locations(ssl_ctx, zap_tls_ca, NULL) != 1) {
+        format_openssl_error(errbuf, sizeof(errbuf));
+        ValkeyModule_Log(ctx, "warning", "zap: failed to load client CA '%s': %s", zap_tls_ca, errbuf);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
+    }
+    STACK_OF(X509_NAME) *ca_names = SSL_load_client_CA_file(zap_tls_ca);
+    if (ca_names) {
+        SSL_CTX_set_client_CA_list(ssl_ctx, ca_names);
+    }
+    SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+
+    return ssl_ctx;
+}
+
+/* --------------------------------------------------------------------------
+ * SSL framed I/O helpers
+ * -------------------------------------------------------------------------- */
+
+static int ssl_read_exact(SSL *ssl, uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        int chunk = (len - off) > (size_t)INT_MAX ? INT_MAX : (int)(len - off);
+        int n = SSL_read(ssl, buf + off, chunk);
+        if (n > 0) {
+            off += (size_t)n;
             continue;
         }
-        if (*p == '"') break;
-        p++;
-    }
-    if (p >= end || *p != '"')
-        return false;
-
-    if (!has_escape) {
-        *out_ptr = start;
-        *out_len = (size_t)(p - start);
-        return true;
-    }
-
-    size_t used = *unesc_used;
-    if (used >= unesc_cap) return false;
-    size_t n = json_unescape_into(start, p, unesc_buf + used, unesc_cap - used);
-    *out_ptr = unesc_buf + used;
-    *out_len = n;
-    *unesc_used = used + n;
-    return true;
-}
-
-/*
- * Zero-alloc JSON string array extractor (up to max_args entries).
- * Populates out_ptrs[i] / out_lens[i] directly into json or unesc_buf.
- */
-static int json_extract_string_array_slices(const char *json, size_t json_len,
-                                            const char *quoted_key, size_t qk_len,
-                                            char *unesc_buf, size_t unesc_cap, size_t *unesc_used,
-                                            const char **out_ptrs, size_t *out_lens, int max_args) {
-    const char *end = json + json_len;
-    const char *p = json_find_key_value(json, json_len, quoted_key, qk_len);
-    if (!p || p >= end || *p != '[')
+        int err = SSL_get_error(ssl, n);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+            continue;
+        }
         return 0;
-    p++; /* skip [ */
-
-    int count = 0;
-    while (p < end && count < max_args) {
-        while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ','))
-            p++;
-        if (p >= end || *p == ']' || *p != '"')
-            break;
-        p++; /* skip opening quote */
-
-        const char *start = p;
-        bool has_escape = false;
-        while (p < end) {
-            if (*p == '\\') {
-                has_escape = true;
-                if (p + 1 < end) p += 2;
-                else return count;
-                continue;
-            }
-            if (*p == '"') break;
-            p++;
-        }
-        if (p >= end || *p != '"')
-            break;
-
-        const char *str_end = p;
-        p++; /* skip closing quote */
-
-        if (!has_escape) {
-            out_ptrs[count] = start;
-            out_lens[count] = (size_t)(str_end - start);
-            count++;
-        } else {
-            size_t used = *unesc_used;
-            if (used >= unesc_cap) break;
-            size_t n = json_unescape_into(start, str_end, unesc_buf + used, unesc_cap - used);
-            out_ptrs[count] = unesc_buf + used;
-            out_lens[count] = n;
-            *unesc_used = used + n;
-            count++;
-        }
     }
-    return count;
+    return 1;
 }
 
-/* Format a ValkeyModuleCallReply into scratch->result_buf (must be called under Valkey GIL). */
-static const char *format_cmd_reply(ValkeyModuleCallReply *reply, char *result_buf,
-                                    size_t *out_len, uint32_t *out_status) {
+static int ssl_write_exact(SSL *ssl, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        int chunk = (len - off) > (size_t)INT_MAX ? INT_MAX : (int)(len - off);
+        int n = SSL_write(ssl, buf + off, chunk);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        int err = SSL_get_error(ssl, n);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+            continue;
+        }
+        return 0;
+    }
+    return 1;
+}
+
+/* --------------------------------------------------------------------------
+ * Recursive binary TLV encoder for ValkeyModuleCallReply (zero JSON)
+ * -------------------------------------------------------------------------- */
+
+static int encode_reply_tlv(ValkeyModuleCallReply *reply, zap_buf_t *out, int depth) {
+    if (depth > ZAP_MAX_RECURSION_DEPTH) {
+        return zap_tlv_error(out, "reply nesting depth exceeded", 28);
+    }
     if (!reply) {
-        static const char kFailed[] = "{\"error\":\"command failed\"}";
-        *out_status = 500;
-        *out_len = sizeof(kFailed) - 1;
-        return kFailed;
+        return zap_buf_push_u8(out, ZAP_VAL_NULL);
     }
+
     int rtype = ValkeyModule_CallReplyType(reply);
-    if (rtype == VALKEYMODULE_REPLY_STRING) {
-        size_t rlen;
-        const char *rval = ValkeyModule_CallReplyStringPtr(reply, &rlen);
-        *out_len = json_format_wrapped(result_buf, ZAP_BUF_SIZE, "{\"result\":\"", rval, rlen, "\"}");
-        return result_buf;
-    } else if (rtype == VALKEYMODULE_REPLY_INTEGER) {
-        long long ival = ValkeyModule_CallReplyInteger(reply);
-        int n = snprintf(result_buf, ZAP_BUF_SIZE, "{\"result\":%lld}", ival);
-        *out_len = n > 0 ? (size_t)n : 0;
-        return result_buf;
-    } else if (rtype == VALKEYMODULE_REPLY_ERROR) {
-        size_t rlen;
-        const char *rval = ValkeyModule_CallReplyStringPtr(reply, &rlen);
-        *out_len = json_format_wrapped(result_buf, ZAP_BUF_SIZE, "{\"error\":\"", rval, rlen, "\"}");
-        *out_status = 400;
-        return result_buf;
-    } else {
-        static const char kOk[] = "{\"result\":\"ok\"}";
-        *out_len = sizeof(kOk) - 1;
-        return kOk;
+    switch (rtype) {
+    case VALKEYMODULE_REPLY_NULL:
+    case VALKEYMODULE_REPLY_ARRAY_NULL:
+        return zap_buf_push_u8(out, ZAP_VAL_NULL);
+
+    case VALKEYMODULE_REPLY_STRING:
+    case VALKEYMODULE_REPLY_SIMPLE_STRING:
+    case VALKEYMODULE_REPLY_VERBATIM_STRING:
+    case VALKEYMODULE_REPLY_BIG_NUMBER: {
+        size_t slen = 0;
+        const char *sptr = ValkeyModule_CallReplyStringPtr(reply, &slen);
+        if (!sptr) slen = 0;
+        if (slen > UINT32_MAX) return 0;
+        return zap_buf_push_u8(out, ZAP_VAL_STRING) &&
+               zap_buf_push_u32(out, (uint32_t)slen) &&
+               zap_buf_push_bytes(out, sptr, slen);
+    }
+
+    case VALKEYMODULE_REPLY_INTEGER: {
+        int64_t ival = (int64_t)ValkeyModule_CallReplyInteger(reply);
+        return zap_buf_push_u8(out, ZAP_VAL_INT64) &&
+               zap_buf_push_u64(out, (uint64_t)ival);
+    }
+
+    case VALKEYMODULE_REPLY_ERROR: {
+        size_t elen = 0;
+        const char *eptr = ValkeyModule_CallReplyStringPtr(reply, &elen);
+        if (!eptr) {
+            eptr = "command error";
+            elen = 13;
+        }
+        return zap_tlv_error(out, eptr, elen);
+    }
+
+    case VALKEYMODULE_REPLY_BOOL: {
+        uint8_t b = ValkeyModule_CallReplyBool(reply) ? 1 : 0;
+        return zap_buf_push_u8(out, ZAP_VAL_BOOL) &&
+               zap_buf_push_u8(out, b);
+    }
+
+    case VALKEYMODULE_REPLY_DOUBLE: {
+        double d = ValkeyModule_CallReplyDouble(reply);
+        uint64_t bits = 0;
+        memcpy(&bits, &d, sizeof(bits));
+        return zap_buf_push_u8(out, ZAP_VAL_DOUBLE) &&
+               zap_buf_push_u64(out, bits);
+    }
+
+    case VALKEYMODULE_REPLY_ARRAY:
+    case VALKEYMODULE_REPLY_SET: {
+        size_t n = ValkeyModule_CallReplyLength(reply);
+        if (n > UINT32_MAX) return 0;
+        if (!zap_buf_push_u8(out, ZAP_VAL_ARRAY) ||
+            !zap_buf_push_u32(out, (uint32_t)n)) {
+            return 0;
+        }
+        for (size_t i = 0; i < n; i++) {
+            ValkeyModuleCallReply *elem = ValkeyModule_CallReplyArrayElement(reply, i);
+            if (!encode_reply_tlv(elem, out, depth + 1)) return 0;
+        }
+        return 1;
+    }
+
+    case VALKEYMODULE_REPLY_MAP: {
+        size_t pairs = ValkeyModule_CallReplyLength(reply);
+        if (pairs > UINT32_MAX / 2) return 0;
+        if (!zap_buf_push_u8(out, ZAP_VAL_ARRAY) ||
+            !zap_buf_push_u32(out, (uint32_t)(pairs * 2))) {
+            return 0;
+        }
+        for (size_t i = 0; i < pairs; i++) {
+            ValkeyModuleCallReply *k = NULL;
+            ValkeyModuleCallReply *v = NULL;
+            ValkeyModule_CallReplyMapElement(reply, i, &k, &v);
+            if (!encode_reply_tlv(k, out, depth + 1) ||
+                !encode_reply_tlv(v, out, depth + 1)) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+
+    default:
+        return zap_buf_push_u8(out, ZAP_VAL_NULL);
     }
 }
 
-/*
- * Handle a single ZAP message — route to KV commands.
- * Parses ZAP header + JSON outside the Valkey GIL, then locks the reused
- * per-connection ThreadSafeContext strictly around ValkeyModule_Call.
- * Returns 0 on successful reply write, -1 on I/O failure.
- */
-static int handle_message(int client_fd, const uint8_t *data, size_t len,
-                          bool framed, ZapScratch *scratch, ValkeyModuleCtx *ctx) {
-    ZapHeader hdr;
-    if (!zap_parse_header(data, len, &hdr)) {
-        static const char err[] = "{\"error\":\"invalid ZAP message\"}";
-        return send_zap_response(client_fd, 400, err, sizeof(err) - 1, framed, scratch);
+/* --------------------------------------------------------------------------
+ * Binary ZAP KV request dispatch (ZAP_MSG_KV_BIN = 302)
+ * -------------------------------------------------------------------------- */
+
+typedef struct {
+    const uint8_t *ptr;
+    uint32_t len;
+} zap_arg_slice_t;
+
+static int parse_binary_argv(const uint8_t *buf, uint32_t len,
+                             zap_arg_slice_t **out_args, uint32_t *out_argc) {
+    *out_args = NULL;
+    *out_argc = 0;
+    if (!buf || len == 0) return 1;
+    if (len < 4) return 0;
+
+    uint32_t argc = zap_read_u32(buf);
+    if (argc > ZAP_MAX_ARGS) return 0;
+    if (argc == 0) return (len == 4);
+
+    zap_arg_slice_t *args = (zap_arg_slice_t *)malloc(sizeof(zap_arg_slice_t) * argc);
+    if (!args) return 0;
+
+    uint32_t off = 4;
+    for (uint32_t i = 0; i < argc; i++) {
+        if (off + 4 > len) {
+            free(args);
+            return 0;
+        }
+        uint32_t alen = zap_read_u32(buf + off);
+        off += 4;
+        if (alen > len - off) {
+            free(args);
+            return 0;
+        }
+        args[i].ptr = buf + off;
+        args[i].len = alen;
+        off += alen;
+    }
+    if (off != len) {
+        free(args);
+        return 0;
     }
 
-    uint32_t path_len, body_len;
-    const char *path = zap_read_text(data, len, hdr.root_offset, ZAP_FIELD_PATH, &path_len);
-    const uint8_t *body_u8 = zap_read_bytes(data, len, hdr.root_offset, ZAP_FIELD_BODY, &body_len);
-    const char *body = body_u8 ? (const char *)body_u8 : "";
-    if (body_len >= ZAP_BUF_SIZE) body_len = 0;
+    *out_args = args;
+    *out_argc = argc;
+    return 1;
+}
 
-    const char *result = NULL;
-    size_t result_len = 0;
+static int send_binary_response(SSL *ssl, uint32_t status, const uint8_t *body, uint32_t body_len) {
+    uint32_t resp_size = 0;
+    uint8_t *resp = zap_build_response(status, body, body_len, &resp_size);
+    if (!resp) return 0;
+    int ok = ssl_write_exact(ssl, resp, resp_size);
+    free(resp);
+    return ok;
+}
+
+static int handle_binary_frame(SSL *ssl, ValkeyModuleCtx *ctx,
+                               const uint8_t *frame, const ZapHeader *hdr) {
+    zap_buf_t out;
+    zap_buf_init(&out);
     uint32_t status = 200;
-    size_t unesc_used = 0;
-    char *result_buf = scratch->result_buf;
 
-    if (path && path_len == 4 && memcmp(path, "/get", 4) == 0) {
-        /* GET — body is JSON: {"key":"mykey"} */
-        const char *key_ptr = NULL;
-        size_t key_len = 0;
-        if (!json_extract_slice(body, body_len, "\"key\"", 5,
-                                scratch->unesc_buf, ZAP_BUF_SIZE, &unesc_used,
-                                &key_ptr, &key_len)) {
-            /* Fallback: treat raw body as key for backwards compat */
-            key_ptr = body;
-            key_len = body_len;
-        }
-
-        if (key_ptr && key_len > 0) {
-            ValkeyModule_ThreadSafeContextLock(ctx);
-            ValkeyModuleString *key = ValkeyModule_CreateString(ctx, key_ptr, key_len);
-            ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, "GET", "s", key);
-            ValkeyModule_FreeString(ctx, key);
-
-            if (reply && ValkeyModule_CallReplyType(reply) == VALKEYMODULE_REPLY_STRING) {
-                size_t rlen;
-                const char *rval = ValkeyModule_CallReplyStringPtr(reply, &rlen);
-                result_len = json_format_wrapped(result_buf, ZAP_BUF_SIZE, "{\"value\":\"", rval, rlen, "\"}");
-                result = result_buf;
-            } else {
-                static const char kNotFound[] = "{\"error\":\"not found\"}";
-                result = kNotFound;
-                result_len = sizeof(kNotFound) - 1;
-                status = 404;
-            }
-            if (reply) ValkeyModule_FreeCallReply(reply);
-            ValkeyModule_ThreadSafeContextUnlock(ctx);
-        } else {
-            static const char kKeyReq[] = "{\"error\":\"key required\"}";
-            result = kKeyReq;
-            result_len = sizeof(kKeyReq) - 1;
-            status = 400;
-        }
-
-    } else if (path && path_len == 4 && memcmp(path, "/set", 4) == 0) {
-        /* SET — body is JSON: {"key":"mykey", "value":"myval"} */
-        const char *key_ptr = NULL, *val_ptr = NULL;
-        size_t key_len = 0, val_len = 0;
-        bool has_key = json_extract_slice(body, body_len, "\"key\"", 5,
-                                          scratch->unesc_buf, ZAP_BUF_SIZE, &unesc_used,
-                                          &key_ptr, &key_len);
-        bool has_val = has_key && json_extract_slice(body, body_len, "\"value\"", 7,
-                                                     scratch->unesc_buf, ZAP_BUF_SIZE, &unesc_used,
-                                                     &val_ptr, &val_len);
-
-        if (has_key && has_val) {
-            ValkeyModule_ThreadSafeContextLock(ctx);
-            ValkeyModuleString *key = ValkeyModule_CreateString(ctx, key_ptr, key_len);
-            ValkeyModuleString *val = ValkeyModule_CreateString(ctx, val_ptr, val_len);
-            ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, "SET", "ss", key, val);
-            ValkeyModule_FreeString(ctx, key);
-            ValkeyModule_FreeString(ctx, val);
-            if (reply) ValkeyModule_FreeCallReply(reply);
-            ValkeyModule_ThreadSafeContextUnlock(ctx);
-
-            static const char kOk[] = "{\"status\":\"ok\"}";
-            result = kOk;
-            result_len = sizeof(kOk) - 1;
-        } else {
-            static const char kBadSet[] = "{\"error\":\"key and value required in JSON body\"}";
-            result = kBadSet;
-            result_len = sizeof(kBadSet) - 1;
-            status = 400;
-        }
-
-    } else if (path && path_len == 4 && memcmp(path, "/del", 4) == 0) {
-        /* DEL — body is JSON: {"key":"mykey"} */
-        const char *key_ptr = NULL;
-        size_t key_len = 0;
-        if (!json_extract_slice(body, body_len, "\"key\"", 5,
-                                scratch->unesc_buf, ZAP_BUF_SIZE, &unesc_used,
-                                &key_ptr, &key_len)) {
-            key_ptr = body;
-            key_len = body_len;
-        }
-
-        if (key_ptr && key_len > 0) {
-            ValkeyModule_ThreadSafeContextLock(ctx);
-            ValkeyModuleString *key = ValkeyModule_CreateString(ctx, key_ptr, key_len);
-            ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, "DEL", "s", key);
-            ValkeyModule_FreeString(ctx, key);
-
-            long long deleted = 0;
-            if (reply && ValkeyModule_CallReplyType(reply) == VALKEYMODULE_REPLY_INTEGER)
-                deleted = ValkeyModule_CallReplyInteger(reply);
-            if (reply) ValkeyModule_FreeCallReply(reply);
-            ValkeyModule_ThreadSafeContextUnlock(ctx);
-
-            int n = snprintf(result_buf, ZAP_BUF_SIZE,
-                             "{\"status\":\"ok\",\"deleted\":%lld}", deleted);
-            result = result_buf;
-            result_len = n > 0 ? (size_t)n : 0;
-        } else {
-            static const char kKeyReq[] = "{\"error\":\"key required\"}";
-            result = kKeyReq;
-            result_len = sizeof(kKeyReq) - 1;
-            status = 400;
-        }
-
-    } else if (path && path_len == 4 && memcmp(path, "/cmd", 4) == 0) {
-        /* Generic command — body is JSON: {"cmd":"COMMAND","args":["arg1","arg2"]} */
-        const char *cmd_ptr = NULL;
-        size_t cmd_len = 0;
-        bool has_cmd = json_extract_slice(body, body_len, "\"cmd\"", 5,
-                                          scratch->unesc_buf, ZAP_BUF_SIZE, &unesc_used,
-                                          &cmd_ptr, &cmd_len);
-
-        if (has_cmd && cmd_len > 0 && cmd_len < 128) {
-            char cmd_buf[128];
-            memcpy(cmd_buf, cmd_ptr, cmd_len);
-            cmd_buf[cmd_len] = '\0';
-
-            const char *arg_ptrs[8];
-            size_t arg_lens[8];
-            int argc = json_extract_string_array_slices(body, body_len, "\"args\"", 6,
-                                                        scratch->unesc_buf, ZAP_BUF_SIZE, &unesc_used,
-                                                        arg_ptrs, arg_lens, 8);
-
-            ValkeyModule_ThreadSafeContextLock(ctx);
-            ValkeyModuleCallReply *reply = NULL;
-            if (argc == 0) {
-                reply = ValkeyModule_Call(ctx, cmd_buf, "");
-            } else {
-                ValkeyModuleString *rm_args[8];
-                char fmt[9];
-                for (int i = 0; i < argc; i++) {
-                    rm_args[i] = ValkeyModule_CreateString(ctx, arg_ptrs[i], arg_lens[i]);
-                    fmt[i] = 's';
-                }
-                fmt[argc] = '\0';
-
-                reply = ValkeyModule_Call(ctx, cmd_buf, fmt,
-                    argc >= 1 ? rm_args[0] : NULL,
-                    argc >= 2 ? rm_args[1] : NULL,
-                    argc >= 3 ? rm_args[2] : NULL,
-                    argc >= 4 ? rm_args[3] : NULL,
-                    argc >= 5 ? rm_args[4] : NULL,
-                    argc >= 6 ? rm_args[5] : NULL,
-                    argc >= 7 ? rm_args[6] : NULL,
-                    argc >= 8 ? rm_args[7] : NULL);
-
-                for (int i = 0; i < argc; i++)
-                    ValkeyModule_FreeString(ctx, rm_args[i]);
-            }
-            result = format_cmd_reply(reply, result_buf, &result_len, &status);
-            if (reply) ValkeyModule_FreeCallReply(reply);
-            ValkeyModule_ThreadSafeContextUnlock(ctx);
-        } else {
-            static const char kCmdReq[] = "{\"error\":\"cmd required in JSON body\"}";
-            result = kCmdReq;
-            result_len = sizeof(kCmdReq) - 1;
-            status = 400;
-        }
-
-    } else {
-        static const char kUnknown[] = "{\"error\":\"unknown path\"}";
-        result = kUnknown;
-        result_len = sizeof(kUnknown) - 1;
-        status = 400;
+    if (hdr->msg_type != ZAP_MSG_KV_BIN) {
+        /* Fail-closed: reject legacy JSON msg_type=301 or unknown message types. */
+        const char *msg = "unsupported ZAP msg_type: pure binary ZAP_MSG_KV_BIN (302) required";
+        zap_tlv_error(&out, msg, strlen(msg));
+        int ok = send_binary_response(ssl, 400, out.data, (uint32_t)out.len);
+        zap_buf_free(&out);
+        (void)ok;
+        return 0; /* close connection fail-closed */
     }
 
-    return send_zap_response(client_fd, status, result, result_len, framed, scratch);
+    uint32_t db = zap_read_u32(frame + hdr->root_offset + ZAP_REQ_DB);
+    uint32_t op_len = 0;
+    const char *op = zap_read_text(frame, hdr->size, hdr->root_offset, ZAP_REQ_OP, &op_len);
+    if (!op || op_len == 0 || op_len > ZAP_MAX_CMD_LEN) {
+        const char *msg = "invalid or missing KV command opcode";
+        zap_tlv_error(&out, msg, strlen(msg));
+        int ok = send_binary_response(ssl, 400, out.data, (uint32_t)out.len);
+        zap_buf_free(&out);
+        return ok;
+    }
+
+    /* Validate command name has no NUL bytes or HTTP/JSON leading characters. */
+    char cmd_name[ZAP_MAX_CMD_LEN + 1];
+    for (uint32_t i = 0; i < op_len; i++) {
+        unsigned char ch = (unsigned char)op[i];
+        if (ch < 0x21 || ch > 0x7E || ch == '/' || ch == '{') {
+            const char *msg = "invalid KV command name (pure binary opcode required)";
+            zap_tlv_error(&out, msg, strlen(msg));
+            int ok = send_binary_response(ssl, 400, out.data, (uint32_t)out.len);
+            zap_buf_free(&out);
+            return ok;
+        }
+        cmd_name[i] = (char)ch;
+    }
+    cmd_name[op_len] = '\0';
+
+    uint32_t args_blob_len = 0;
+    const uint8_t *args_blob = zap_read_bytes(frame, hdr->size, hdr->root_offset,
+                                              ZAP_REQ_ARGS, &args_blob_len);
+    zap_arg_slice_t *args = NULL;
+    uint32_t argc = 0;
+    if (!parse_binary_argv(args_blob, args_blob_len, &args, &argc)) {
+        const char *msg = "malformed binary argv payload";
+        zap_tlv_error(&out, msg, strlen(msg));
+        int ok = send_binary_response(ssl, 400, out.data, (uint32_t)out.len);
+        zap_buf_free(&out);
+        return ok;
+    }
+
+    ValkeyModule_ThreadSafeContextLock(ctx);
+
+    if (ValkeyModule_SelectDb(ctx, (int)db) != VALKEYMODULE_OK) {
+        ValkeyModule_ThreadSafeContextUnlock(ctx);
+        free(args);
+        const char *msg = "invalid database index";
+        zap_tlv_error(&out, msg, strlen(msg));
+        int ok = send_binary_response(ssl, 400, out.data, (uint32_t)out.len);
+        zap_buf_free(&out);
+        return ok;
+    }
+
+    ValkeyModuleCallReply *reply = NULL;
+    if (argc == 0) {
+        reply = ValkeyModule_Call(ctx, cmd_name, "!E");
+    } else {
+        ValkeyModuleString **rm_args = (ValkeyModuleString **)malloc(sizeof(ValkeyModuleString *) * argc);
+        if (rm_args) {
+            for (uint32_t i = 0; i < argc; i++) {
+                rm_args[i] = ValkeyModule_CreateString(ctx, (const char *)args[i].ptr, args[i].len);
+            }
+            reply = ValkeyModule_Call(ctx, cmd_name, "v!E", rm_args, (size_t)argc);
+            for (uint32_t i = 0; i < argc; i++) {
+                ValkeyModule_FreeString(ctx, rm_args[i]);
+            }
+            free(rm_args);
+        }
+    }
+
+    if (!reply) {
+        status = 500;
+        const char *msg = "command execution failed";
+        zap_tlv_error(&out, msg, strlen(msg));
+    } else {
+        if (ValkeyModule_CallReplyType(reply) == VALKEYMODULE_REPLY_ERROR) {
+            status = 400;
+        }
+        if (!encode_reply_tlv(reply, &out, 0)) {
+            zap_buf_free(&out);
+            status = 500;
+            const char *msg = "failed to encode binary reply";
+            zap_tlv_error(&out, msg, strlen(msg));
+        }
+        ValkeyModule_FreeCallReply(reply);
+    }
+
+    ValkeyModule_ThreadSafeContextUnlock(ctx);
+    free(args);
+
+    int ok = send_binary_response(ssl, status, out.data, (uint32_t)out.len);
+    zap_buf_free(&out);
+    return ok;
 }
 
-/*
- * Listener thread — accepts ZAP connections and serves persistent keepalive frames.
- * Heap-allocates ZapScratch so thread stack usage stays under 1 KiB (safe on
- * Alpine/musl's 128 KiB default pthread stack even under -O2 inlining).
- */
+/* --------------------------------------------------------------------------
+ * Per-connection worker thread (keep-alive Pure-PQ mTLS 1.3 + binary ZAP loop)
+ * Heap-allocates frame scratch buffer so stack usage stays < 4 KiB on musl.
+ * -------------------------------------------------------------------------- */
+
+typedef struct {
+    int fd;
+} zap_conn_arg_t;
+
+static void *zap_conn_thread(void *arg) {
+    zap_conn_arg_t *carg = (zap_conn_arg_t *)arg;
+    int client_fd = carg->fd;
+    free(carg);
+
+    int nodelay = 1;
+    setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    int keepalive = 1;
+    setsockopt(client_fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+#ifdef SO_NOSIGPIPE
+    int nosigpipe = 1;
+    setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
+#endif
+
+    /* Bound TLS handshake duration against slowloris / plaintext stalls. */
+    struct timeval tv;
+    tv.tv_sec = ZAP_HANDSHAKE_TIMEOUT_SEC;
+    tv.tv_usec = 0;
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    SSL *ssl = SSL_new(zap_ssl_ctx);
+    if (!ssl) {
+        close(client_fd);
+        goto done;
+    }
+    if (SSL_set_fd(ssl, client_fd) != 1) {
+        SSL_free(ssl);
+        close(client_fd);
+        goto done;
+    }
+
+    /* Fail-closed Pure-PQ mTLS 1.3 handshake (rejects plaintext TCP, HTTP, RESP, classical TLS). */
+    if (SSL_accept(ssl) != 1 || !verify_accepted_pq_mtls(ssl, zap_pure_pq)) {
+        ERR_clear_error();
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+        close(client_fd);
+        goto done;
+    }
+
+    tv.tv_sec = ZAP_IDLE_TIMEOUT_SEC;
+    tv.tv_usec = 0;
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    uint8_t *scratch = (uint8_t *)malloc(ZAP_CONN_SCRATCH_SIZE);
+    if (!scratch) {
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+        close(client_fd);
+        goto done;
+    }
+
+    ValkeyModuleCtx *ctx = ValkeyModule_GetThreadSafeContext(NULL);
+
+    while (zap_running) {
+        uint8_t hdr_buf[ZAP_HEADER_SIZE];
+        if (!ssl_read_exact(ssl, hdr_buf, ZAP_HEADER_SIZE)) {
+            break;
+        }
+        ZapHeader hdr;
+        if (!zap_parse_header_only(hdr_buf, ZAP_HEADER_SIZE, &hdr)) {
+            /* Invalid magic (e.g. HTTP or JSON inside TLS) — fail closed immediately. */
+            break;
+        }
+
+        uint8_t *frame = scratch;
+        int heap_frame = 0;
+        if (hdr.size > ZAP_CONN_SCRATCH_SIZE) {
+            frame = (uint8_t *)malloc(hdr.size);
+            if (!frame) break;
+            heap_frame = 1;
+        }
+        memcpy(frame, hdr_buf, ZAP_HEADER_SIZE);
+
+        size_t rem = hdr.size - ZAP_HEADER_SIZE;
+        if (rem > 0 && !ssl_read_exact(ssl, frame + ZAP_HEADER_SIZE, rem)) {
+            if (heap_frame) free(frame);
+            break;
+        }
+
+        int cont = handle_binary_frame(ssl, ctx, frame, &hdr);
+        if (heap_frame) free(frame);
+        if (!cont) break;
+    }
+
+    ValkeyModule_FreeThreadSafeContext(ctx);
+    free(scratch);
+    SSL_shutdown(ssl);
+    SSL_free(ssl);
+    close(client_fd);
+
+done:
+    pthread_mutex_lock(&zap_conn_mu);
+    zap_active_conns--;
+    pthread_mutex_unlock(&zap_conn_mu);
+    return NULL;
+}
+
+/* --------------------------------------------------------------------------
+ * Accept loop thread
+ * -------------------------------------------------------------------------- */
+
 static void *zap_listener_thread(void *arg) {
     (void)arg;
-    ZapScratch *scratch = malloc(sizeof(*scratch));
-    if (!scratch) return NULL;
 
     while (zap_running) {
         int client_fd = accept(zap_server_fd, NULL, NULL);
         if (client_fd < 0) {
             if (errno == EINTR) continue;
-            break;
-        }
-
-        int one = 1;
-        setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
-        struct timeval tv;
-        tv.tv_sec = ZAP_IO_TIMEOUT_SEC;
-        tv.tv_usec = 0;
-        setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-        scratch->rx_pos = 0;
-        scratch->rx_end = 0;
-
-        ValkeyModuleCtx *ctx = ValkeyModule_GetThreadSafeContext(NULL);
-        if (!ctx) {
-            close(client_fd);
+            if (!zap_running) break;
             continue;
         }
 
-        while (zap_running) {
-            const uint8_t *frame = NULL;
-            size_t frame_len = 0;
-            bool framed = false;
-            int rc = read_zap_frame_buffered(client_fd, scratch, &frame, &frame_len, &framed);
-            if (rc <= 0)
-                break;
-            if (handle_message(client_fd, frame, frame_len, framed, scratch, ctx) != 0)
-                break;
+        pthread_mutex_lock(&zap_conn_mu);
+        if (zap_active_conns >= ZAP_MAX_CONNS) {
+            pthread_mutex_unlock(&zap_conn_mu);
+            close(client_fd);
+            continue;
         }
+        zap_active_conns++;
+        pthread_mutex_unlock(&zap_conn_mu);
 
-        ValkeyModule_FreeThreadSafeContext(ctx);
-        close(client_fd);
+        zap_conn_arg_t *carg = (zap_conn_arg_t *)malloc(sizeof(zap_conn_arg_t));
+        if (!carg) {
+            close(client_fd);
+            pthread_mutex_lock(&zap_conn_mu);
+            zap_active_conns--;
+            pthread_mutex_unlock(&zap_conn_mu);
+            continue;
+        }
+        carg->fd = client_fd;
+
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&attr, ZAP_THREAD_STACK_SIZE);
+        pthread_t tid;
+        if (pthread_create(&tid, &attr, zap_conn_thread, carg) != 0) {
+            free(carg);
+            close(client_fd);
+            pthread_mutex_lock(&zap_conn_mu);
+            zap_active_conns--;
+            pthread_mutex_unlock(&zap_conn_mu);
+        }
+        pthread_attr_destroy(&attr);
     }
 
-    free(scratch);
     return NULL;
 }
 
-/*
- * Module load — start ZAP listener.
- */
+/* --------------------------------------------------------------------------
+ * TLS path resolution & module lifecycle
+ * -------------------------------------------------------------------------- */
+
+static void resolve_tls_defaults(void) {
+    const char *v;
+    if (zap_tls_ca[0] == '\0' && (v = first_env("ZAP_TLS_CA", "KV_ZAP_TLS_CA", "HANZO_ZAP_TLS_CA"))) {
+        snprintf(zap_tls_ca, sizeof(zap_tls_ca), "%s", v);
+    }
+    if (zap_tls_cert[0] == '\0' && (v = first_env("ZAP_TLS_CERT", "KV_ZAP_TLS_CERT", "HANZO_ZAP_TLS_CERT"))) {
+        snprintf(zap_tls_cert, sizeof(zap_tls_cert), "%s", v);
+    }
+    if (zap_tls_key[0] == '\0' && (v = first_env("ZAP_TLS_KEY", "KV_ZAP_TLS_KEY", "HANZO_ZAP_TLS_KEY"))) {
+        snprintf(zap_tls_key, sizeof(zap_tls_key), "%s", v);
+    }
+
+    const char *dir = getenv("HANZO_PQ_TLS_DIR");
+    if (!dir || dir[0] == '\0') {
+        dir = ZAP_DEFAULT_TLS_DIR;
+    }
+
+    char *cand = (char *)malloc(PATH_MAX);
+    if (!cand) return;
+    if (zap_tls_ca[0] == '\0') {
+        snprintf(cand, PATH_MAX, "%s/ca.crt", dir);
+        if (access(cand, R_OK) == 0) snprintf(zap_tls_ca, sizeof(zap_tls_ca), "%s", cand);
+    }
+    if (zap_tls_cert[0] == '\0') {
+        snprintf(cand, PATH_MAX, "%s/tls.crt", dir);
+        if (access(cand, R_OK) == 0) snprintf(zap_tls_cert, sizeof(zap_tls_cert), "%s", cand);
+    }
+    if (zap_tls_key[0] == '\0') {
+        snprintf(cand, PATH_MAX, "%s/tls.key", dir);
+        if (access(cand, R_OK) == 0) snprintf(zap_tls_key, sizeof(zap_tls_key), "%s", cand);
+    }
+    free(cand);
+}
+
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
-    if (ValkeyModule_Init(ctx, "zap", 1, VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR)
+    if (ValkeyModule_Init(ctx, "zap", 2, VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
-    zap_port = 9653;
-    snprintf(zap_bind, sizeof(zap_bind), "127.0.0.1");
+    zap_port = ZAP_DEFAULT_PORT;
+    snprintf(zap_bind, sizeof(zap_bind), "0.0.0.0");
+    zap_tls_ca[0] = '\0';
+    zap_tls_cert[0] = '\0';
+    zap_tls_key[0] = '\0';
+    zap_pure_pq = 1;
+    zap_thread_started = 0;
 
-    /* Check KV_ZAP_BIND environment variable (e.g. 127.0.0.1 behind PQ ZAP gateway).
-     * Fail closed if explicitly configured to an invalid IPv4 address. */
+    signal(SIGPIPE, SIG_IGN);
+
     const char *env_bind = getenv("KV_ZAP_BIND");
     if (env_bind && env_bind[0] != '\0') {
         struct in_addr parsed_addr;
@@ -702,37 +946,43 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         snprintf(zap_bind, sizeof(zap_bind), "%s", env_bind);
     }
 
-    /* Check KV_ZAP_PORT environment variable fallback */
     const char *env_port = getenv("KV_ZAP_PORT");
-    if (env_port) {
+    if (env_port && env_port[0] != '\0') {
         int parsed = 0;
-        if (parse_port(env_port, &parsed))
-            zap_port = parsed;
-        else
-            ValkeyModule_Log(ctx, "warning", "zap: ignoring invalid KV_ZAP_PORT='%s'", env_port);
+        if (!parse_port(env_port, &parsed)) {
+            ValkeyModule_Log(ctx, "warning", "zap: invalid KV_ZAP_PORT='%s' (fail-closed)", env_port);
+            return VALKEYMODULE_ERR;
+        }
+        zap_port = parsed;
     }
 
-    /* Parse optional arguments: PORT/--port/--port= and BIND/--bind/--bind= */
+    const char *env_req_pq = first_env("HANZO_ZAP_REQUIRE_PQ", "KV_ZAP_PURE_PQ", NULL);
+    if (env_req_pq) {
+        int parsed = 1;
+        if (!parse_bool_str(env_req_pq, &parsed)) {
+            ValkeyModule_Log(ctx, "warning", "zap: invalid HANZO_ZAP_REQUIRE_PQ/KV_ZAP_PURE_PQ='%s' (fail-closed)", env_req_pq);
+            return VALKEYMODULE_ERR;
+        }
+        zap_pure_pq = parsed;
+    }
+
     for (int i = 0; i < argc; i++) {
         const char *arg = ValkeyModule_StringPtrLen(argv[i], NULL);
         if ((strcasecmp(arg, "PORT") == 0 || strcmp(arg, "--port") == 0) && i + 1 < argc) {
             const char *val = ValkeyModule_StringPtrLen(argv[++i], NULL);
-            int parsed = 0;
-            if (parse_port(val, &parsed))
-                zap_port = parsed;
-            else
-                ValkeyModule_Log(ctx, "warning", "zap: ignoring invalid port argument '%s'", val);
+            if (!parse_port(val, &zap_port)) {
+                ValkeyModule_Log(ctx, "warning", "zap: invalid port argument '%s' (fail-closed)", val);
+                return VALKEYMODULE_ERR;
+            }
         } else if (strncmp(arg, "--port=", 7) == 0) {
-            int parsed = 0;
-            if (parse_port(arg + 7, &parsed))
-                zap_port = parsed;
-            else
-                ValkeyModule_Log(ctx, "warning", "zap: ignoring invalid port argument '%s'", arg);
+            if (!parse_port(arg + 7, &zap_port)) {
+                ValkeyModule_Log(ctx, "warning", "zap: invalid port argument '%s' (fail-closed)", arg);
+                return VALKEYMODULE_ERR;
+            }
         } else if ((strcasecmp(arg, "BIND") == 0 || strcmp(arg, "--bind") == 0) && i + 1 < argc) {
             const char *val = ValkeyModule_StringPtrLen(argv[++i], NULL);
             struct in_addr parsed_addr;
-            if (strlen(val) >= sizeof(zap_bind) ||
-                inet_pton(AF_INET, val, &parsed_addr) != 1) {
+            if (strlen(val) >= sizeof(zap_bind) || inet_pton(AF_INET, val, &parsed_addr) != 1) {
                 ValkeyModule_Log(ctx, "warning", "zap: invalid bind argument '%s' (fail-closed)", val);
                 return VALKEYMODULE_ERR;
             }
@@ -740,18 +990,58 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         } else if (strncmp(arg, "--bind=", 7) == 0) {
             const char *val = arg + 7;
             struct in_addr parsed_addr;
-            if (strlen(val) >= sizeof(zap_bind) ||
-                inet_pton(AF_INET, val, &parsed_addr) != 1) {
+            if (strlen(val) >= sizeof(zap_bind) || inet_pton(AF_INET, val, &parsed_addr) != 1) {
                 ValkeyModule_Log(ctx, "warning", "zap: invalid bind argument '%s' (fail-closed)", arg);
                 return VALKEYMODULE_ERR;
             }
             snprintf(zap_bind, sizeof(zap_bind), "%s", val);
+        } else if ((strcasecmp(arg, "TLS_CA") == 0 || strcmp(arg, "--tls-ca") == 0) && i + 1 < argc) {
+            snprintf(zap_tls_ca, sizeof(zap_tls_ca), "%s", ValkeyModule_StringPtrLen(argv[++i], NULL));
+        } else if (strncmp(arg, "--tls-ca=", 9) == 0) {
+            snprintf(zap_tls_ca, sizeof(zap_tls_ca), "%s", arg + 9);
+        } else if ((strcasecmp(arg, "TLS_CERT") == 0 || strcmp(arg, "--tls-cert") == 0) && i + 1 < argc) {
+            snprintf(zap_tls_cert, sizeof(zap_tls_cert), "%s", ValkeyModule_StringPtrLen(argv[++i], NULL));
+        } else if (strncmp(arg, "--tls-cert=", 11) == 0) {
+            snprintf(zap_tls_cert, sizeof(zap_tls_cert), "%s", arg + 11);
+        } else if ((strcasecmp(arg, "TLS_KEY") == 0 || strcmp(arg, "--tls-key") == 0) && i + 1 < argc) {
+            snprintf(zap_tls_key, sizeof(zap_tls_key), "%s", ValkeyModule_StringPtrLen(argv[++i], NULL));
+        } else if (strncmp(arg, "--tls-key=", 10) == 0) {
+            snprintf(zap_tls_key, sizeof(zap_tls_key), "%s", arg + 10);
+        } else if ((strcasecmp(arg, "REQUIRE_PQ") == 0 || strcmp(arg, "--require-pq") == 0) && i + 1 < argc) {
+            const char *val = ValkeyModule_StringPtrLen(argv[++i], NULL);
+            if (!parse_bool_str(val, &zap_pure_pq)) {
+                ValkeyModule_Log(ctx, "warning", "zap: invalid require-pq argument '%s' (fail-closed)", val);
+                return VALKEYMODULE_ERR;
+            }
+        } else if (strncmp(arg, "--require-pq=", 13) == 0) {
+            if (!parse_bool_str(arg + 13, &zap_pure_pq)) {
+                ValkeyModule_Log(ctx, "warning", "zap: invalid require-pq argument '%s' (fail-closed)", arg);
+                return VALKEYMODULE_ERR;
+            }
         }
+    }
+
+    resolve_tls_defaults();
+
+    /* Fail-closed: NEVER open a plaintext ZAP listener on :9653. */
+    if (zap_tls_ca[0] == '\0' || zap_tls_cert[0] == '\0' || zap_tls_key[0] == '\0') {
+        ValkeyModule_Log(ctx, "warning",
+            "zap: Pure-PQ mTLS 1.3 requires CA, cert, and key (set ZAP_TLS_{CA,CERT,KEY} "
+            "or mount %s/{ca.crt,tls.crt,tls.key}); refusing plaintext ZAP listener (fail-closed)",
+            ZAP_DEFAULT_TLS_DIR);
+        return VALKEYMODULE_ERR;
+    }
+
+    zap_ssl_ctx = init_pq_ssl_ctx(ctx);
+    if (!zap_ssl_ctx) {
+        return VALKEYMODULE_ERR;
     }
 
     zap_server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (zap_server_fd < 0) {
-        ValkeyModule_Log(ctx, "warning", "zap: failed to create listener socket: %s", strerror(errno));
+        ValkeyModule_Log(ctx, "warning", "zap: socket() failed: %s", strerror(errno));
+        SSL_CTX_free(zap_ssl_ctx);
+        zap_ssl_ctx = NULL;
         return VALKEYMODULE_ERR;
     }
 
@@ -765,49 +1055,53 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         ValkeyModule_Log(ctx, "warning", "zap: invalid bind address '%s'", zap_bind);
         close(zap_server_fd);
         zap_server_fd = -1;
+        SSL_CTX_free(zap_ssl_ctx);
+        zap_ssl_ctx = NULL;
         return VALKEYMODULE_ERR;
     }
-    addr.sin_port = htons(zap_port);
+    addr.sin_port = htons((uint16_t)zap_port);
 
     if (bind(zap_server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        ValkeyModule_Log(ctx, "warning", "zap: failed to bind %s:%d: %s",
-                         zap_bind, zap_port, strerror(errno));
+        ValkeyModule_Log(ctx, "warning", "zap: bind(%s:%d) failed: %s", zap_bind, zap_port, strerror(errno));
         close(zap_server_fd);
         zap_server_fd = -1;
+        SSL_CTX_free(zap_ssl_ctx);
+        zap_ssl_ctx = NULL;
+        return VALKEYMODULE_ERR;
+    }
+    if (listen(zap_server_fd, 128) < 0) {
+        ValkeyModule_Log(ctx, "warning", "zap: listen(%s:%d) failed: %s", zap_bind, zap_port, strerror(errno));
+        close(zap_server_fd);
+        zap_server_fd = -1;
+        SSL_CTX_free(zap_ssl_ctx);
+        zap_ssl_ctx = NULL;
         return VALKEYMODULE_ERR;
     }
 
-    if (listen(zap_server_fd, 32) < 0) {
-        ValkeyModule_Log(ctx, "warning", "zap: failed to listen on %s:%d: %s",
-                         zap_bind, zap_port, strerror(errno));
-        close(zap_server_fd);
-        zap_server_fd = -1;
-        return VALKEYMODULE_ERR;
-    }
-
+    zap_running = 1;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, ZAP_THREAD_STACK_SIZE);
-
-    zap_running = 1;
     int rc = pthread_create(&zap_thread, &attr, zap_listener_thread, NULL);
     pthread_attr_destroy(&attr);
     if (rc != 0) {
         zap_running = 0;
         close(zap_server_fd);
         zap_server_fd = -1;
-        ValkeyModule_Log(ctx, "warning", "zap: failed to start listener thread: %s", strerror(rc));
+        SSL_CTX_free(zap_ssl_ctx);
+        zap_ssl_ctx = NULL;
+        ValkeyModule_Log(ctx, "warning", "zap: failed to start listener thread");
         return VALKEYMODULE_ERR;
     }
     zap_thread_started = 1;
 
-    ValkeyModule_Log(ctx, "notice", "zap: listening on %s:%d", zap_bind, zap_port);
+    ValkeyModule_Log(ctx, "notice",
+        "zap: listening on %s:%d (Pure-PQ mTLS 1.3 %s, binary ZAP_MSG_KV_BIN=302, fail-closed)",
+        zap_bind, zap_port,
+        zap_pure_pq ? "MLKEM1024+ML-DSA" : "MLKEM1024:X25519MLKEM768");
     return VALKEYMODULE_OK;
 }
 
-/*
- * Module unload — stop ZAP listener.
- */
 int ValkeyModule_OnUnload(ValkeyModuleCtx *ctx) {
     zap_running = 0;
     if (zap_server_fd >= 0) {
@@ -819,6 +1113,10 @@ int ValkeyModule_OnUnload(ValkeyModuleCtx *ctx) {
         pthread_join(zap_thread, NULL);
         zap_thread_started = 0;
     }
-    ValkeyModule_Log(ctx, "notice", "zap: listener stopped");
+    if (zap_ssl_ctx) {
+        SSL_CTX_free(zap_ssl_ctx);
+        zap_ssl_ctx = NULL;
+    }
+    ValkeyModule_Log(ctx, "notice", "zap: Pure-PQ mTLS 1.3 listener stopped");
     return VALKEYMODULE_OK;
 }
