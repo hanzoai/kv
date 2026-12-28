@@ -1,6 +1,11 @@
 #!/bin/sh
-GIT_SHA1=`(git show-ref --head --hash=8 2> /dev/null || echo 00000000) | head -n1`
-GIT_DIRTY=`git diff --no-ext-diff -- ../src ../deps 2> /dev/null | wc -l`
+# In a source archive Git treats two paths as a directory comparison.
+GIT_DIRTY=0
+if GIT_SHA1=$(git rev-parse --verify --short=8 HEAD 2>/dev/null); then
+    git diff --quiet --no-ext-diff -- ../src ../deps || GIT_DIRTY=1
+else
+    GIT_SHA1=00000000
+fi
 BUILD_ID=`uname -n`"-"`date +%s`
 if [ -n "$SOURCE_DATE_EPOCH" ]; then
   BUILD_ID=$(date -u -d "@$SOURCE_DATE_EPOCH" +%s 2>/dev/null || date -u -r "$SOURCE_DATE_EPOCH" +%s 2>/dev/null || date -u +%s)

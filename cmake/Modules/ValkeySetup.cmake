@@ -10,6 +10,14 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_EXPORT_COMPILE_COMMANDS 1)
 
 processorcount(VALKEY_PROCESSOR_COUNT)
+# The allocator runs make during configure, before cmake --build takes over.
+if (NOT VALKEY_PROCESSOR_COUNT)
+    set(VALKEY_PROCESSOR_COUNT 1)
+endif ()
+if ("$ENV{CMAKE_BUILD_PARALLEL_LEVEL}" MATCHES "^[1-9][0-9]*$"
+    AND "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}" LESS VALKEY_PROCESSOR_COUNT)
+    set(VALKEY_PROCESSOR_COUNT "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}")
+endif ()
 message(STATUS "Processor count: ${VALKEY_PROCESSOR_COUNT}")
 
 # Installed executables will have this permissions
