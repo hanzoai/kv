@@ -158,6 +158,24 @@ func TestLoadConfigRejectsSentinelEnvAndEnforcesStrictQuasar(t *testing.T) {
 		t.Fatalf("expected MinReplicasToWrite=2, got %d", cfg.MinReplicasToWrite)
 	}
 
+	// Kubernetes service-link KV_PORT="tcp://..." must not override or fail startup.
+	cleanEnv["KV_PORT"] = "tcp://10.43.253.192:6380"
+	cfgLink, err := LoadConfigFromEnv(
+		func(k string) string { return cleanEnv[k] },
+		[]string{"KV_NODE_ID=kv-0", "KV_ADVERTISE_ADDR=kv-0.kv:6379"},
+	)
+	if err != nil {
+		t.Fatalf("expected K8s service-link KV_PORT to be ignored, got %v", err)
+	}
+	if cfgLink.Port != defaultKVPort {
+		t.Fatalf("expected default Port=%d when KV_PORT is K8s service link, got %d", defaultKVPort, cfgLink.Port)
+	}
+	cleanEnv["KV_PORT"] = "not-a-port"
+	if _, err := LoadConfigFromEnv(func(k string) string { return cleanEnv[k] }, []string{"KV_NODE_ID=kv-0", "KV_ADVERTISE_ADDR=kv-0.kv:6379"}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected invalid non-K8s KV_PORT to fail with ErrInvalidConfig, got %v", err)
+	}
+	delete(cleanEnv, "KV_PORT")
+
 	store := lease.NewMemoryStore("quasar-test")
 	sup, err := NewSupervisor(cfg, store, newFakeKVAdmin(), nil, SupervisorOptions{})
 	if err != nil {

@@ -240,7 +240,8 @@ func LoadConfigFromEnv(lookup func(string) string, environ []string) (Config, er
 		}
 	}
 
-	if rawPort := get("KV_PORT"); rawPort != "" {
+	// Ignore Kubernetes service-link URLs (e.g. tcp://10.43.x.x:6380) injected when enableServiceLinks=true.
+	if rawPort := get("KV_PORT"); rawPort != "" && !isKubernetesServiceLink(rawPort) {
 		p, err := strconv.Atoi(rawPort)
 		if err != nil || p < 0 || p > 65535 {
 			return Config{}, fmt.Errorf("%w: invalid KV_PORT %q", ErrInvalidConfig, rawPort)
@@ -940,6 +941,13 @@ func validateKVTLSGroups(groups string) error {
 		return fmt.Errorf("%w: KV_TLS_GROUPS must specify at least one post-quantum ML-KEM group (e.g. MLKEM1024)", ErrInvalidConfig)
 	}
 	return nil
+}
+
+func isKubernetesServiceLink(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(low, "tcp://") ||
+		strings.HasPrefix(low, "udp://") ||
+		strings.HasPrefix(low, "sctp://")
 }
 
 func parseBool(v string) (bool, error) {
