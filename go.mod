@@ -1,6 +1,6 @@
 module github.com/hanzokv/go/v9
 
-go 1.27.1
+go 1.27.5
 
 require (
 	github.com/bsm/ginkgo/v2 v2.12.0

@@ -1,6 +1,6 @@
 module github.com/hanzokv/go/internal/customvet
 
-go 1.27.1
+go 1.27.5
 
 require golang.org/x/tools v0.5.0
 

@@ -1,6 +1,6 @@
 module github.com/hanzokv/go/extra/kvprometheus/v9
 
-go 1.27.1
+go 1.27.5
 
 replace github.com/hanzokv/go/v9 => ../..
 
