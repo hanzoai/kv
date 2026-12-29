@@ -42,10 +42,12 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/objects.h>
 #include <openssl/pem.h>
+#include <openssl/sha.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -613,6 +615,191 @@ static int send_binary_response(SSL *ssl, uint32_t status, const uint8_t *body, 
     return ok;
 }
 
+/*
+ * Handle AUTH [username] password inside ValkeyModule thread-safe context.
+ * ValkeyModule_Call(ctx, "AUTH", ...) is disallowed on module contexts, so we
+ * validate the credentials directly against Valkey's live ACL table via
+ * `ACL GETUSER <user>` using constant-time SHA-256 comparison (OpenSSL
+ * SHA256 + CRYPTO_memcmp) on top of already-verified Pure-PQ mTLS 1.3.
+ */
+static int handle_zap_auth(ValkeyModuleCtx *ctx,
+                           const zap_arg_slice_t *args,
+                           uint32_t argc,
+                           zap_buf_t *out,
+                           uint32_t *out_status) {
+    const char *user_ptr = "default";
+    size_t user_len = 7;
+    const uint8_t *pass_ptr = NULL;
+    size_t pass_len = 0;
+
+    if (argc == 1) {
+        pass_ptr = args[0].ptr;
+        pass_len = args[0].len;
+    } else if (argc == 2) {
+        user_ptr = (const char *)args[0].ptr;
+        user_len = args[0].len;
+        pass_ptr = args[1].ptr;
+        pass_len = args[1].len;
+    } else {
+        *out_status = 400;
+        const char *msg = "ERR wrong number of arguments for 'auth' command";
+        return zap_tlv_error(out, msg, strlen(msg));
+    }
+
+    uint8_t digest[SHA256_DIGEST_LENGTH];
+    SHA256(pass_ptr, pass_len, digest);
+    static const char hex_chars[] = "0123456789abcdef";
+    char digest_hex[SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
+        digest_hex[i * 2]     = hex_chars[(digest[i] >> 4) & 0x0f];
+        digest_hex[i * 2 + 1] = hex_chars[digest[i] & 0x0f];
+    }
+
+    ValkeyModuleString *u_str = ValkeyModule_CreateString(ctx, user_ptr, user_len);
+    ValkeyModuleCallReply *acl = ValkeyModule_Call(ctx, "ACL", "cs", "GETUSER", u_str);
+    ValkeyModule_FreeString(ctx, u_str);
+
+    int enabled = 0;
+    int nopass = 0;
+    int pass_match = 0;
+
+    if (acl && (ValkeyModule_CallReplyType(acl) == VALKEYMODULE_REPLY_ARRAY ||
+                ValkeyModule_CallReplyType(acl) == VALKEYMODULE_REPLY_MAP)) {
+        size_t n = ValkeyModule_CallReplyLength(acl);
+        /* RESP2 array returns alternating key, val pairs (2*i, 2*i+1). */
+        for (size_t i = 0; i + 1 < n; i += 2) {
+            ValkeyModuleCallReply *k = ValkeyModule_CallReplyArrayElement(acl, i);
+            ValkeyModuleCallReply *v = ValkeyModule_CallReplyArrayElement(acl, i + 1);
+            if (!k || !v) continue;
+            size_t klen = 0;
+            const char *ks = ValkeyModule_CallReplyStringPtr(k, &klen);
+            if (!ks) continue;
+
+            if (klen == 5 && memcmp(ks, "flags", 5) == 0 &&
+                ValkeyModule_CallReplyType(v) == VALKEYMODULE_REPLY_ARRAY) {
+                size_t fn = ValkeyModule_CallReplyLength(v);
+                for (size_t j = 0; j < fn; j++) {
+                    ValkeyModuleCallReply *fe = ValkeyModule_CallReplyArrayElement(v, j);
+                    size_t flen = 0;
+                    const char *fs = fe ? ValkeyModule_CallReplyStringPtr(fe, &flen) : NULL;
+                    if (!fs) continue;
+                    if (flen == 2 && memcmp(fs, "on", 2) == 0) enabled = 1;
+                    if (flen == 6 && memcmp(fs, "nopass", 6) == 0) nopass = 1;
+                }
+            } else if (klen == 9 && memcmp(ks, "passwords", 9) == 0 &&
+                       ValkeyModule_CallReplyType(v) == VALKEYMODULE_REPLY_ARRAY) {
+                size_t pn = ValkeyModule_CallReplyLength(v);
+                for (size_t j = 0; j < pn; j++) {
+                    ValkeyModuleCallReply *pe = ValkeyModule_CallReplyArrayElement(v, j);
+                    size_t plen = 0;
+                    const char *ps = pe ? ValkeyModule_CallReplyStringPtr(pe, &plen) : NULL;
+                    if (ps && plen == sizeof(digest_hex) &&
+                        CRYPTO_memcmp(ps, digest_hex, sizeof(digest_hex)) == 0) {
+                        pass_match = 1;
+                    }
+                }
+            }
+        }
+    }
+    if (acl) {
+        ValkeyModule_FreeCallReply(acl);
+    }
+    OPENSSL_cleanse(digest, sizeof(digest));
+    OPENSSL_cleanse(digest_hex, sizeof(digest_hex));
+
+    if (enabled && (nopass || pass_match)) {
+        *out_status = 200;
+        return zap_buf_push_u8(out, ZAP_VAL_STRING) &&
+               zap_buf_push_u32(out, 2) &&
+               zap_buf_push_bytes(out, "OK", 2);
+    }
+    *out_status = 400;
+    const char *msg = "WRONGPASS invalid username-password pair or user is disabled.";
+    return zap_tlv_error(out, msg, strlen(msg));
+}
+
+/*
+ * Enforce Valkey's replica-read-only (READONLY) and min-replicas-to-write
+ * (NOREPLICAS) write fences on binary ZAP commands. ValkeyModule_Call executes
+ * through an internal fake client that bypasses processCommand's normal write
+ * gates, so ZAP must explicitly honor replica role and min-replicas-to-write
+ * (used by hanzod HA fencing to prove a fenced node refuses writes).
+ */
+static int is_zap_write_cmd(const char *cmd) {
+    static const char *const write_cmds[] = {
+        "SET", "SETEX", "PSETEX", "SETNX", "MSET", "MSETNX", "GETSET", "GETDEL",
+        "APPEND", "INCR", "INCRBY", "INCRBYFLOAT", "DECR", "DECRBY",
+        "DEL", "UNLINK", "EXPIRE", "EXPIREAT", "PEXPIRE", "PEXPIREAT", "PERSIST",
+        "RENAME", "RENAMENX", "COPY", "RESTORE", "MIGRATE",
+        "HSET", "HSETNX", "HMSET", "HDEL", "HINCRBY", "HINCRBYFLOAT",
+        "LPUSH", "LPUSHX", "RPUSH", "RPUSHX", "LPOP", "RPOP", "LSET", "LREM", "LTRIM", "LMOVE",
+        "SADD", "SREM", "SPOP", "SMOVE", "SUNIONSTORE", "SINTERSTORE", "SDIFFSTORE",
+        "ZADD", "ZREM", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZREMRANGEBYSCORE", "ZREMRANGEBYRANK", "ZREMRANGEBYLEX",
+        "XADD", "XDEL", "XTRIM", "XACK", "XGROUP", "XCLAIM", "XAUTOCLAIM",
+        "PFADD", "PFMERGE", "BITOP", "SETBIT", "SETRANGE",
+        "FLUSHDB", "FLUSHALL", "SWAPDB", "EVAL", "EVALSHA", "FCALL",
+        NULL
+    };
+    for (int i = 0; write_cmds[i] != NULL; i++) {
+        if (strcasecmp(cmd, write_cmds[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int check_zap_write_fence(ValkeyModuleCtx *ctx, const char *cmd_name,
+                                 zap_buf_t *out, uint32_t *out_status) {
+    if (!is_zap_write_cmd(cmd_name)) return 1; /* read/admin command allowed */
+
+    int cflags = ValkeyModule_GetContextFlags(ctx);
+    if (cflags & VALKEYMODULE_CTX_FLAGS_REPLICA) {
+        *out_status = 400;
+        const char *msg = "READONLY You can't write against a read only replica.";
+        zap_tlv_error(out, msg, strlen(msg));
+        return 0;
+    }
+
+    long min_replicas = 0;
+    ValkeyModuleCallReply *cfg = ValkeyModule_Call(ctx, "CONFIG", "cc", "GET", "min-replicas-to-write");
+    if (cfg && (ValkeyModule_CallReplyType(cfg) == VALKEYMODULE_REPLY_ARRAY ||
+                ValkeyModule_CallReplyType(cfg) == VALKEYMODULE_REPLY_MAP) &&
+        ValkeyModule_CallReplyLength(cfg) >= 2) {
+        ValkeyModuleCallReply *val = ValkeyModule_CallReplyArrayElement(cfg, 1);
+        size_t vlen = 0;
+        const char *vs = val ? ValkeyModule_CallReplyStringPtr(val, &vlen) : NULL;
+        if (vs && vlen > 0) {
+            char tmp[32];
+            size_t clen = vlen < sizeof(tmp) - 1 ? vlen : sizeof(tmp) - 1;
+            memcpy(tmp, vs, clen);
+            tmp[clen] = '\0';
+            min_replicas = strtol(tmp, NULL, 10);
+        }
+    }
+    if (cfg) ValkeyModule_FreeCallReply(cfg);
+
+    if (min_replicas > 0) {
+        long good_slaves = 0;
+        ValkeyModuleCallReply *info = ValkeyModule_Call(ctx, "INFO", "c", "replication");
+        if (info) {
+            size_t ilen = 0;
+            const char *is = ValkeyModule_CallReplyStringPtr(info, &ilen);
+            if (is && ilen > 0) {
+                const char *p = strstr(is, "connected_slaves:");
+                if (p) {
+                    good_slaves = strtol(p + 17, NULL, 10);
+                }
+            }
+            ValkeyModule_FreeCallReply(info);
+        }
+        if (good_slaves < min_replicas) {
+            *out_status = 400;
+            const char *msg = "NOREPLICAS Not enough good replicas to write.";
+            zap_tlv_error(out, msg, strlen(msg));
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int handle_binary_frame(SSL *ssl, ValkeyModuleCtx *ctx,
                                const uint8_t *frame, const ZapHeader *hdr) {
     zap_buf_t out;
@@ -681,6 +868,28 @@ static int handle_binary_frame(SSL *ssl, ValkeyModuleCtx *ctx,
     }
 
     ValkeyModuleCallReply *reply = NULL;
+    if (strcasecmp(cmd_name, "AUTH") == 0) {
+        if (!handle_zap_auth(ctx, args, argc, &out, &status)) {
+            zap_buf_free(&out);
+            status = 500;
+            const char *msg = "failed to encode auth reply";
+            zap_tlv_error(&out, msg, strlen(msg));
+        }
+        ValkeyModule_ThreadSafeContextUnlock(ctx);
+        free(args);
+        int ok = send_binary_response(ssl, status, out.data, (uint32_t)out.len);
+        zap_buf_free(&out);
+        return ok;
+    }
+
+    if (!check_zap_write_fence(ctx, cmd_name, &out, &status)) {
+        ValkeyModule_ThreadSafeContextUnlock(ctx);
+        free(args);
+        int ok = send_binary_response(ssl, status, out.data, (uint32_t)out.len);
+        zap_buf_free(&out);
+        return ok;
+    }
+
     if (argc == 0) {
         reply = ValkeyModule_Call(ctx, cmd_name, "!E");
     } else {
