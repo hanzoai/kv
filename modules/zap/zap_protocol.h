@@ -173,7 +173,8 @@ static inline uint32_t zap_write_response(uint8_t *buf, size_t cap,
         int32_t rel = (int32_t)(ZAP_ROOT_SIZE - ZAP_RESP_BODY);
         zap_write_u32(buf + root + ZAP_RESP_BODY, (uint32_t)rel);
         zap_write_u32(buf + root + ZAP_RESP_BODY + 4, body_len);
-        memcpy(buf + root + ZAP_ROOT_SIZE, body, body_len);
+        uint8_t *dest = buf + root + ZAP_ROOT_SIZE;
+        if (dest != body) memcpy(dest, body, body_len);
     }
     uint32_t data_end = root + ZAP_ROOT_SIZE + body_len;
     if (total > data_end) memset(buf + data_end, 0, total - data_end);

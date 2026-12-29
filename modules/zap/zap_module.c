@@ -17,8 +17,8 @@
  *   - Rejects plaintext TCP, RESP, HTTP, and JSON frames immediately.
  *   - Heap-allocates connection buffers so every stack frame stays < 8 KiB
  *     (safe on Alpine/musl 128 KiB default pthread stacks).
- *   - Acquires ValkeyModule_ThreadSafeContextLock around every KV call and
- *     passes '!' to replicate writes to AOF and replicas.
+ *   - Acquires ValkeyModule_ThreadSafeContextLock around every KV call.
+ *     The engine enforces write admission and replicates accepted writes.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -33,6 +33,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,7 +58,12 @@
 #define ZAP_HANDSHAKE_TIMEOUT_SEC   5
 #define ZAP_IDLE_TIMEOUT_SEC        300
 #define ZAP_THREAD_STACK_SIZE       (512 * 1024)
-#define ZAP_CONN_SCRATCH_SIZE       65536u
+#define ZAP_CONN_SCRATCH_SIZE       4096u
+/* Bound heap-backed frames across ALL sockets, not per worker. Small
+ * requests and short responses never contend on this counter. */
+#define ZAP_FRAME_HEAP_LIMIT        (2u * ZAP_MAX_FRAME)
+#define ZAP_SMALL_ARGS              8u
+#define ZAP_REPLY_PREFIX            (ZAP_HEADER_SIZE + ZAP_ROOT_SIZE)
 #define ZAP_MAX_CMD_LEN             64u
 #define ZAP_MAX_RECURSION_DEPTH     32
 
@@ -68,7 +74,8 @@ static char zap_tls_cert[PATH_MAX] = "";
 static char zap_tls_key[PATH_MAX] = "";
 static int zap_pure_pq = 1;
 
-static volatile int zap_running = 0;
+static atomic_int zap_running = 0;
+static atomic_size_t zap_frame_bytes = 0;
 static int zap_thread_started = 0;
 static pthread_t zap_thread;
 static int zap_server_fd = -1;
@@ -76,6 +83,12 @@ static SSL_CTX *zap_ssl_ctx = NULL;
 
 static pthread_mutex_t zap_conn_mu = PTHREAD_MUTEX_INITIALIZER;
 static int zap_active_conns = 0;
+/* A detached worker can still return through module code after its last
+ * unlock. Keep one joinable handle. Each exiting worker reaps its predecessor
+ * after releasing the engine context and before publishing its own exit. */
+static pthread_t zap_finished;
+static int zap_has_finished = 0;
+static int zap_join_failed = 0;
 
 /* --------------------------------------------------------------------------
  * Helpers: parsing, env lookup, dynamic byte buffer
@@ -128,19 +141,37 @@ typedef struct {
     uint8_t *data;
     size_t len;
     size_t cap;
+    uint8_t small[512];
 } zap_buf_t;
 
+/* The counter only accounts for ownership. It does not publish data. */
+static void *frame_resize(void *ptr, size_t old, size_t size) {
+    if (size < old || size > ZAP_MAX_FRAME) return NULL;
+    size_t extra = size - old;
+    size_t used = atomic_load_explicit(&zap_frame_bytes, memory_order_relaxed);
+    do {
+        if (used > ZAP_FRAME_HEAP_LIMIT - extra) return NULL;
+    } while (!atomic_compare_exchange_weak_explicit(&zap_frame_bytes, &used, used + extra,
+                                                   memory_order_relaxed, memory_order_relaxed));
+    void *p = realloc(ptr, size);
+    if (!p) atomic_fetch_sub_explicit(&zap_frame_bytes, extra, memory_order_relaxed);
+    return p;
+}
+
+static void frame_free(void *ptr, size_t size) {
+    free(ptr);
+    atomic_fetch_sub_explicit(&zap_frame_bytes, size, memory_order_relaxed);
+}
+
 static void zap_buf_init(zap_buf_t *b) {
-    b->data = NULL;
-    b->len = 0;
-    b->cap = 0;
+    b->data = b->small;
+    b->len = ZAP_REPLY_PREFIX;
+    b->cap = sizeof(b->small);
 }
 
 static void zap_buf_free(zap_buf_t *b) {
-    free(b->data);
-    b->data = NULL;
-    b->len = 0;
-    b->cap = 0;
+    if (b->data != b->small) frame_free(b->data, b->cap);
+    zap_buf_init(b);
 }
 
 static int zap_buf_reserve(zap_buf_t *b, size_t extra) {
@@ -148,17 +179,14 @@ static int zap_buf_reserve(zap_buf_t *b, size_t extra) {
         return 0;
     size_t need = b->len + extra;
     if (need <= b->cap) return 1;
-    size_t new_cap = b->cap ? b->cap : 256;
-    while (new_cap < need) {
-        if (new_cap > ZAP_MAX_FRAME / 2) {
-            new_cap = ZAP_MAX_FRAME;
-            break;
-        }
-        new_cap *= 2;
-    }
-    if (new_cap < need) return 0;
-    uint8_t *p = (uint8_t *)realloc(b->data, new_cap);
+    /* Round a single large value only to frame alignment. Repeated small
+     * appends still grow geometrically for arrays. */
+    size_t new_cap = b->cap > ZAP_MAX_FRAME / 2 ? ZAP_MAX_FRAME : b->cap * 2;
+    if (new_cap < need) new_cap = (need + 7u) & ~(size_t)7u;
+    uint8_t *p = b->data == b->small ? frame_resize(NULL, 0, new_cap)
+                                     : frame_resize(b->data, b->cap, new_cap);
     if (!p) return 0;
+    if (b->data == b->small) memcpy(p + ZAP_REPLY_PREFIX, b->data + ZAP_REPLY_PREFIX, b->len - ZAP_REPLY_PREFIX);
     b->data = p;
     b->cap = new_cap;
     return 1;
@@ -431,7 +459,7 @@ static int ssl_read_exact(SSL *ssl, uint8_t *buf, size_t len) {
             continue;
         }
         int err = SSL_get_error(ssl, n);
-        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+        if ((err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) && errno == EINTR) {
             continue;
         }
         return 0;
@@ -449,7 +477,7 @@ static int ssl_write_exact(SSL *ssl, const uint8_t *buf, size_t len) {
             continue;
         }
         int err = SSL_get_error(ssl, n);
-        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+        if ((err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) && errno == EINTR) {
             continue;
         }
         return 0;
@@ -457,105 +485,101 @@ static int ssl_write_exact(SSL *ssl, const uint8_t *buf, size_t len) {
     return 1;
 }
 
-/* --------------------------------------------------------------------------
- * Recursive binary TLV encoder for ValkeyModuleCallReply (zero JSON)
- * -------------------------------------------------------------------------- */
+/* CallArgv delivers typed values synchronously. Append their binary ZAP
+ * representations straight into the final frame. A nested error is an
+ * element of the array. Only a top-level error changes the request status. */
+typedef struct {
+    zap_buf_t *buf;
+    uint32_t status;
+    unsigned depth;
+    int failed;
+} zap_reply_t;
 
-static int encode_reply_tlv(ValkeyModuleCallReply *reply, zap_buf_t *out, int depth) {
-    if (depth > ZAP_MAX_RECURSION_DEPTH) {
-        return zap_tlv_error(out, "reply nesting depth exceeded", 28);
-    }
-    if (!reply) {
-        return zap_buf_push_u8(out, ZAP_VAL_NULL);
-    }
-
-    int rtype = ValkeyModule_CallReplyType(reply);
-    switch (rtype) {
-    case VALKEYMODULE_REPLY_NULL:
-    case VALKEYMODULE_REPLY_ARRAY_NULL:
-        return zap_buf_push_u8(out, ZAP_VAL_NULL);
-
-    case VALKEYMODULE_REPLY_STRING:
-    case VALKEYMODULE_REPLY_SIMPLE_STRING:
-    case VALKEYMODULE_REPLY_VERBATIM_STRING:
-    case VALKEYMODULE_REPLY_BIG_NUMBER: {
-        size_t slen = 0;
-        const char *sptr = ValkeyModule_CallReplyStringPtr(reply, &slen);
-        if (!sptr) slen = 0;
-        if (slen > UINT32_MAX) return 0;
-        return zap_buf_push_u8(out, ZAP_VAL_STRING) &&
-               zap_buf_push_u32(out, (uint32_t)slen) &&
-               zap_buf_push_bytes(out, sptr, slen);
-    }
-
-    case VALKEYMODULE_REPLY_INTEGER: {
-        int64_t ival = (int64_t)ValkeyModule_CallReplyInteger(reply);
-        return zap_buf_push_u8(out, ZAP_VAL_INT64) &&
-               zap_buf_push_u64(out, (uint64_t)ival);
-    }
-
-    case VALKEYMODULE_REPLY_ERROR: {
-        size_t elen = 0;
-        const char *eptr = ValkeyModule_CallReplyStringPtr(reply, &elen);
-        if (!eptr) {
-            eptr = "command error";
-            elen = 13;
-        }
-        return zap_tlv_error(out, eptr, elen);
-    }
-
-    case VALKEYMODULE_REPLY_BOOL: {
-        uint8_t b = ValkeyModule_CallReplyBool(reply) ? 1 : 0;
-        return zap_buf_push_u8(out, ZAP_VAL_BOOL) &&
-               zap_buf_push_u8(out, b);
-    }
-
-    case VALKEYMODULE_REPLY_DOUBLE: {
-        double d = ValkeyModule_CallReplyDouble(reply);
-        uint64_t bits = 0;
-        memcpy(&bits, &d, sizeof(bits));
-        return zap_buf_push_u8(out, ZAP_VAL_DOUBLE) &&
-               zap_buf_push_u64(out, bits);
-    }
-
-    case VALKEYMODULE_REPLY_ARRAY:
-    case VALKEYMODULE_REPLY_SET: {
-        size_t n = ValkeyModule_CallReplyLength(reply);
-        if (n > UINT32_MAX) return 0;
-        if (!zap_buf_push_u8(out, ZAP_VAL_ARRAY) ||
-            !zap_buf_push_u32(out, (uint32_t)n)) {
-            return 0;
-        }
-        for (size_t i = 0; i < n; i++) {
-            ValkeyModuleCallReply *elem = ValkeyModule_CallReplyArrayElement(reply, i);
-            if (!encode_reply_tlv(elem, out, depth + 1)) return 0;
-        }
-        return 1;
-    }
-
-    case VALKEYMODULE_REPLY_MAP: {
-        size_t pairs = ValkeyModule_CallReplyLength(reply);
-        if (pairs > UINT32_MAX / 2) return 0;
-        if (!zap_buf_push_u8(out, ZAP_VAL_ARRAY) ||
-            !zap_buf_push_u32(out, (uint32_t)(pairs * 2))) {
-            return 0;
-        }
-        for (size_t i = 0; i < pairs; i++) {
-            ValkeyModuleCallReply *k = NULL;
-            ValkeyModuleCallReply *v = NULL;
-            ValkeyModule_CallReplyMapElement(reply, i, &k, &v);
-            if (!encode_reply_tlv(k, out, depth + 1) ||
-                !encode_reply_tlv(v, out, depth + 1)) {
-                return 0;
-            }
-        }
-        return 1;
-    }
-
-    default:
-        return zap_buf_push_u8(out, ZAP_VAL_NULL);
-    }
+static void reply_invalid(void *ctx) {
+    ((zap_reply_t *)ctx)->failed = 1;
 }
+
+static void reply_attribute(void *ctx, size_t n) {
+    /* Attributes precede the value. They cannot be a second TLV root. */
+    (void)n;
+    reply_invalid(ctx);
+}
+
+static void reply_null(void *ctx) {
+    zap_reply_t *r = ctx;
+    if (!r->failed && !zap_buf_push_u8(r->buf, ZAP_VAL_NULL)) r->failed = 1;
+}
+
+static void reply_string(void *ctx, const char *data, size_t n) {
+    zap_reply_t *r = ctx;
+    if (r->failed) return;
+    if (n > UINT32_MAX || !zap_buf_push_u8(r->buf, ZAP_VAL_STRING) ||
+        !zap_buf_push_u32(r->buf, (uint32_t)n) || !zap_buf_push_bytes(r->buf, data, n))
+        r->failed = 1;
+}
+
+static void reply_verbatim(void *ctx, const char *data, size_t n, const char *format) {
+    (void)format;
+    reply_string(ctx, data, n);
+}
+
+static void reply_error(void *ctx, const char *data, size_t n) {
+    zap_reply_t *r = ctx;
+    if (!r->depth) r->status = 400;
+    if (!r->failed && !zap_tlv_error(r->buf, data, n)) r->failed = 1;
+}
+
+static void reply_integer(void *ctx, long long value) {
+    zap_reply_t *r = ctx;
+    if (!r->failed && (!zap_buf_push_u8(r->buf, ZAP_VAL_INT64) ||
+                       !zap_buf_push_u64(r->buf, (uint64_t)value))) r->failed = 1;
+}
+
+static void reply_double(void *ctx, double value) {
+    zap_reply_t *r = ctx;
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    if (!r->failed && (!zap_buf_push_u8(r->buf, ZAP_VAL_DOUBLE) ||
+                       !zap_buf_push_u64(r->buf, bits))) r->failed = 1;
+}
+
+static void reply_bool(void *ctx, int value) {
+    zap_reply_t *r = ctx;
+    if (!r->failed && (!zap_buf_push_u8(r->buf, ZAP_VAL_BOOL) ||
+                       !zap_buf_push_u8(r->buf, value != 0))) r->failed = 1;
+}
+
+static void reply_array(void *ctx, size_t n) {
+    zap_reply_t *r = ctx;
+    if (r->failed) return;
+    if (++r->depth > ZAP_MAX_RECURSION_DEPTH || n > UINT32_MAX ||
+        !zap_buf_push_u8(r->buf, ZAP_VAL_ARRAY) ||
+        !zap_buf_push_u32(r->buf, (uint32_t)n)) r->failed = 1;
+}
+
+static void reply_map(void *ctx, size_t n) {
+    if (n > UINT32_MAX / 2) reply_invalid(ctx);
+    else reply_array(ctx, n * 2);
+}
+
+static void reply_end(void *ctx) {
+    zap_reply_t *r = ctx;
+    if (r->depth) r->depth--;
+    else r->failed = 1;
+}
+
+static const ValkeyModuleReplyHandlers zap_reply_handlers = {
+    .version = VALKEYMODULE_REPLY_HANDLERS_VERSION,
+    .null = reply_null, .nullBulkString = reply_null, .nullArray = reply_null,
+    .bulkString = reply_string, .simpleString = reply_string, .bigNumber = reply_string,
+    .verbatimString = reply_verbatim, .error = reply_error,
+    .integer = reply_integer, .doubleVal = reply_double, .boolVal = reply_bool,
+    .arrayStart = reply_array, .arrayEnd = reply_end,
+    .mapStart = reply_map, .mapEnd = reply_end,
+    .setStart = reply_array, .setEnd = reply_end,
+    .attributeStart = reply_attribute, .attributeEnd = reply_invalid,
+    .replyParsingError = reply_invalid,
+};
 
 /* --------------------------------------------------------------------------
  * Binary ZAP KV request dispatch (ZAP_MSG_KV_BIN = 302)
@@ -568,53 +592,54 @@ typedef struct {
 
 static int parse_binary_argv(const uint8_t *buf, uint32_t len,
                              zap_arg_slice_t **out_args, uint32_t *out_argc) {
-    *out_args = NULL;
     *out_argc = 0;
     if (!buf || len == 0) return 1;
     if (len < 4) return 0;
 
     uint32_t argc = zap_read_u32(buf);
-    if (argc > ZAP_MAX_ARGS) return 0;
+    if (argc > ZAP_MAX_ARGS || argc > (len - 4) / 4) return 0;
     if (argc == 0) return (len == 4);
 
-    zap_arg_slice_t *args = (zap_arg_slice_t *)malloc(sizeof(zap_arg_slice_t) * argc);
+    zap_arg_slice_t *args = argc <= ZAP_SMALL_ARGS ? *out_args : malloc(sizeof(*args) * argc);
     if (!args) return 0;
 
     uint32_t off = 4;
     for (uint32_t i = 0; i < argc; i++) {
-        if (off + 4 > len) {
-            free(args);
-            return 0;
-        }
+        if (len - off < 4) goto malformed;
         uint32_t alen = zap_read_u32(buf + off);
         off += 4;
-        if (alen > len - off) {
-            free(args);
-            return 0;
-        }
+        if (alen > len - off) goto malformed;
         args[i].ptr = buf + off;
         args[i].len = alen;
         off += alen;
     }
-    if (off != len) {
-        free(args);
-        return 0;
-    }
-
+    if (off != len) goto malformed;
     *out_args = args;
     *out_argc = argc;
     return 1;
+
+malformed:
+    if (args != *out_args) free(args);
+    return 0;
 }
 
-static int send_binary_response(SSL *ssl, uint32_t status, const uint8_t *body, uint32_t body_len) {
-    uint32_t resp_size = 0;
-    uint8_t *resp = zap_build_response(status, body, body_len, &resp_size);
-    if (!resp) return 0;
-    int ok = ssl_write_exact(ssl, resp, resp_size);
-    free(resp);
+static int send_binary_response(SSL *ssl, uint32_t status, zap_buf_t *out) {
+    size_t pad = (8u - (out->len & 7u)) & 7u;
+    int ok = 0;
+    if (zap_buf_reserve(out, pad)) {
+        uint32_t size = zap_write_response(out->data, out->cap, status, out->data + ZAP_REPLY_PREFIX,
+                                           (uint32_t)(out->len - ZAP_REPLY_PREFIX));
+        ok = size && ssl_write_exact(ssl, out->data, size);
+    }
+    zap_buf_free(out);
     return ok;
 }
 
+static uint32_t build_error(zap_buf_t *out, uint32_t status, const char *msg) {
+    /* An error must fit inline, even when the frame budget is full. */
+    zap_buf_free(out);
+    return zap_tlv_error(out, msg, strlen(msg)) ? status : 0;
+}
 /*
  * Handle AUTH [username] password inside ValkeyModule thread-safe context.
  * ValkeyModule_Call(ctx, "AUTH", ...) is disallowed on module contexts, so we
@@ -718,217 +743,78 @@ static int handle_zap_auth(ValkeyModuleCtx *ctx,
     return zap_tlv_error(out, msg, strlen(msg));
 }
 
-/*
- * Enforce Valkey's replica-read-only (READONLY) and min-replicas-to-write
- * (NOREPLICAS) write fences on binary ZAP commands. ValkeyModule_Call executes
- * through an internal fake client that bypasses processCommand's normal write
- * gates, so ZAP must explicitly honor replica role and min-replicas-to-write
- * (used by hanzod HA fencing to prove a fenced node refuses writes).
- */
-static int is_zap_write_cmd(const char *cmd) {
-    static const char *const write_cmds[] = {
-        "SET", "SETEX", "PSETEX", "SETNX", "MSET", "MSETNX", "GETSET", "GETDEL",
-        "APPEND", "INCR", "INCRBY", "INCRBYFLOAT", "DECR", "DECRBY",
-        "DEL", "UNLINK", "EXPIRE", "EXPIREAT", "PEXPIRE", "PEXPIREAT", "PERSIST",
-        "RENAME", "RENAMENX", "COPY", "RESTORE", "MIGRATE",
-        "HSET", "HSETNX", "HMSET", "HDEL", "HINCRBY", "HINCRBYFLOAT",
-        "LPUSH", "LPUSHX", "RPUSH", "RPUSHX", "LPOP", "RPOP", "LSET", "LREM", "LTRIM", "LMOVE",
-        "SADD", "SREM", "SPOP", "SMOVE", "SUNIONSTORE", "SINTERSTORE", "SDIFFSTORE",
-        "ZADD", "ZREM", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZREMRANGEBYSCORE", "ZREMRANGEBYRANK", "ZREMRANGEBYLEX",
-        "XADD", "XDEL", "XTRIM", "XACK", "XGROUP", "XCLAIM", "XAUTOCLAIM",
-        "PFADD", "PFMERGE", "BITOP", "SETBIT", "SETRANGE",
-        "FLUSHDB", "FLUSHALL", "SWAPDB", "EVAL", "EVALSHA", "FCALL",
-        NULL
-    };
-    for (int i = 0; write_cmds[i] != NULL; i++) {
-        if (strcasecmp(cmd, write_cmds[i]) == 0) return 1;
+/* The engine derives flags after resolving command filters and subcommands.
+ * Gate the actual operation, including commands added in future versions,
+ * without a second command table or a CONFIG/INFO round trip on each write. */
+static int call_native(ValkeyModuleCtx *ctx, const char *cmd, size_t cmd_len,
+                       const zap_arg_slice_t *args, uint32_t argc,
+                       zap_buf_t *out, uint32_t *status) {
+    ValkeyModuleString *local[ZAP_SMALL_ARGS + 1];
+    ValkeyModuleString **argv = argc <= ZAP_SMALL_ARGS ? local : malloc((argc + 1) * sizeof(*argv));
+    if (!argv) return 0;
+    uint32_t count = 0;
+    for (; count <= argc; count++) {
+        const char *p = count ? (const char *)args[count - 1].ptr : cmd;
+        size_t len = count ? args[count - 1].len : cmd_len;
+        argv[count] = ValkeyModule_CreateString(ctx, p, len);
+        if (!argv[count]) break;
     }
-    return 0;
+    const int flags = VALKEYMODULE_CALL_ARGV_REPLICATE |
+                      VALKEYMODULE_CALL_ARGV_ERRORS_AS_REPLIES |
+                      VALKEYMODULE_CALL_ARGV_RESPECT_DENY_OOM |
+                      VALKEYMODULE_CALL_ARGV_DIRECT_STRINGS |
+                      VALKEYMODULE_CALL_ARGV_ENFORCE_FENCES;
+    zap_reply_t reply = {.buf = out, .status = 200};
+    int ok = count == argc + 1 &&
+             ValkeyModule_CallArgv(ctx, argv, (int)count, flags, &zap_reply_handlers, &reply) == VALKEYMODULE_OK &&
+             !reply.failed && reply.depth == 0 && out->len > ZAP_REPLY_PREFIX;
+    while (count) ValkeyModule_FreeString(ctx, argv[--count]);
+    if (argv != local) free(argv);
+    *status = reply.status;
+    return ok;
 }
 
-static int check_zap_write_fence(ValkeyModuleCtx *ctx, const char *cmd_name,
-                                 zap_buf_t *out, uint32_t *out_status) {
-    if (!is_zap_write_cmd(cmd_name)) return 1; /* read/admin command allowed */
-
-    int cflags = ValkeyModule_GetContextFlags(ctx);
-    if (cflags & VALKEYMODULE_CTX_FLAGS_REPLICA) {
-        *out_status = 400;
-        const char *msg = "READONLY You can't write against a read only replica.";
-        zap_tlv_error(out, msg, strlen(msg));
-        return 0;
-    }
-
-    long min_replicas = 0;
-    ValkeyModuleCallReply *cfg = ValkeyModule_Call(ctx, "CONFIG", "cc", "GET", "min-replicas-to-write");
-    if (cfg && (ValkeyModule_CallReplyType(cfg) == VALKEYMODULE_REPLY_ARRAY ||
-                ValkeyModule_CallReplyType(cfg) == VALKEYMODULE_REPLY_MAP) &&
-        ValkeyModule_CallReplyLength(cfg) >= 2) {
-        ValkeyModuleCallReply *val = ValkeyModule_CallReplyArrayElement(cfg, 1);
-        size_t vlen = 0;
-        const char *vs = val ? ValkeyModule_CallReplyStringPtr(val, &vlen) : NULL;
-        if (vs && vlen > 0) {
-            char tmp[32];
-            size_t clen = vlen < sizeof(tmp) - 1 ? vlen : sizeof(tmp) - 1;
-            memcpy(tmp, vs, clen);
-            tmp[clen] = '\0';
-            min_replicas = strtol(tmp, NULL, 10);
-        }
-    }
-    if (cfg) ValkeyModule_FreeCallReply(cfg);
-
-    if (min_replicas > 0) {
-        long good_slaves = 0;
-        ValkeyModuleCallReply *info = ValkeyModule_Call(ctx, "INFO", "c", "replication");
-        if (info) {
-            size_t ilen = 0;
-            const char *is = ValkeyModule_CallReplyStringPtr(info, &ilen);
-            if (is && ilen > 0) {
-                const char *p = strstr(is, "connected_slaves:");
-                if (p) {
-                    good_slaves = strtol(p + 17, NULL, 10);
-                }
-            }
-            ValkeyModule_FreeCallReply(info);
-        }
-        if (good_slaves < min_replicas) {
-            *out_status = 400;
-            const char *msg = "NOREPLICAS Not enough good replicas to write.";
-            zap_tlv_error(out, msg, strlen(msg));
-            return 0;
-        }
-    }
-    return 1;
-}
-
-static int handle_binary_frame(SSL *ssl, ValkeyModuleCtx *ctx,
-                               const uint8_t *frame, const ZapHeader *hdr) {
-    zap_buf_t out;
-    zap_buf_init(&out);
-    uint32_t status = 200;
-
+static uint32_t dispatch_binary_frame(ValkeyModuleCtx *ctx, const uint8_t *frame,
+                                      const ZapHeader *hdr, zap_buf_t *out) {
     if (hdr->msg_type != ZAP_MSG_KV_BIN) {
-        /* Fail-closed: reject legacy JSON msg_type=301 or unknown message types. */
-        const char *msg = "unsupported ZAP msg_type: pure binary ZAP_MSG_KV_BIN (302) required";
-        zap_tlv_error(&out, msg, strlen(msg));
-        int ok = send_binary_response(ssl, 400, out.data, (uint32_t)out.len);
-        zap_buf_free(&out);
-        (void)ok;
-        return 0; /* close connection fail-closed */
+        return build_error(out, 400, "unsupported ZAP msg_type: pure binary ZAP_MSG_KV_BIN (302) required");
     }
 
     uint32_t db = zap_read_u32(frame + hdr->root_offset + ZAP_REQ_DB);
     uint32_t op_len = 0;
     const char *op = zap_read_text(frame, hdr->size, hdr->root_offset, ZAP_REQ_OP, &op_len);
-    if (!op || op_len == 0 || op_len > ZAP_MAX_CMD_LEN) {
-        const char *msg = "invalid or missing KV command opcode";
-        zap_tlv_error(&out, msg, strlen(msg));
-        int ok = send_binary_response(ssl, 400, out.data, (uint32_t)out.len);
-        zap_buf_free(&out);
-        return ok;
-    }
-
-    /* Validate command name has no NUL bytes or HTTP/JSON leading characters. */
-    char cmd_name[ZAP_MAX_CMD_LEN + 1];
+    if (!op || op_len == 0 || op_len > ZAP_MAX_CMD_LEN)
+        return build_error(out, 400, "invalid or missing KV command opcode");
     for (uint32_t i = 0; i < op_len; i++) {
         unsigned char ch = (unsigned char)op[i];
-        if (ch < 0x21 || ch > 0x7E || ch == '/' || ch == '{') {
-            const char *msg = "invalid KV command name (pure binary opcode required)";
-            zap_tlv_error(&out, msg, strlen(msg));
-            int ok = send_binary_response(ssl, 400, out.data, (uint32_t)out.len);
-            zap_buf_free(&out);
-            return ok;
-        }
-        cmd_name[i] = (char)ch;
+        if (ch < 0x21 || ch > 0x7E || ch == '/' || ch == '{')
+            return build_error(out, 400, "invalid KV command name (pure binary opcode required)");
     }
-    cmd_name[op_len] = '\0';
 
     uint32_t args_blob_len = 0;
-    const uint8_t *args_blob = zap_read_bytes(frame, hdr->size, hdr->root_offset,
-                                              ZAP_REQ_ARGS, &args_blob_len);
-    zap_arg_slice_t *args = NULL;
+    const uint8_t *blob = zap_read_bytes(frame, hdr->size, hdr->root_offset, ZAP_REQ_ARGS, &args_blob_len);
+    zap_arg_slice_t local[ZAP_SMALL_ARGS];
+    zap_arg_slice_t *args = local;
     uint32_t argc = 0;
-    if (!parse_binary_argv(args_blob, args_blob_len, &args, &argc)) {
-        const char *msg = "malformed binary argv payload";
-        zap_tlv_error(&out, msg, strlen(msg));
-        int ok = send_binary_response(ssl, 400, out.data, (uint32_t)out.len);
-        zap_buf_free(&out);
-        return ok;
-    }
+    if (!parse_binary_argv(blob, args_blob_len, &args, &argc))
+        return build_error(out, 400, "malformed binary argv payload");
 
+    uint32_t status = 200;
+    int ok;
     ValkeyModule_ThreadSafeContextLock(ctx);
-
     if (ValkeyModule_SelectDb(ctx, (int)db) != VALKEYMODULE_OK) {
-        ValkeyModule_ThreadSafeContextUnlock(ctx);
-        free(args);
+        status = 400;
         const char *msg = "invalid database index";
-        zap_tlv_error(&out, msg, strlen(msg));
-        int ok = send_binary_response(ssl, 400, out.data, (uint32_t)out.len);
-        zap_buf_free(&out);
-        return ok;
-    }
-
-    ValkeyModuleCallReply *reply = NULL;
-    if (strcasecmp(cmd_name, "AUTH") == 0) {
-        if (!handle_zap_auth(ctx, args, argc, &out, &status)) {
-            zap_buf_free(&out);
-            status = 500;
-            const char *msg = "failed to encode auth reply";
-            zap_tlv_error(&out, msg, strlen(msg));
-        }
-        ValkeyModule_ThreadSafeContextUnlock(ctx);
-        free(args);
-        int ok = send_binary_response(ssl, status, out.data, (uint32_t)out.len);
-        zap_buf_free(&out);
-        return ok;
-    }
-
-    if (!check_zap_write_fence(ctx, cmd_name, &out, &status)) {
-        ValkeyModule_ThreadSafeContextUnlock(ctx);
-        free(args);
-        int ok = send_binary_response(ssl, status, out.data, (uint32_t)out.len);
-        zap_buf_free(&out);
-        return ok;
-    }
-
-    if (argc == 0) {
-        reply = ValkeyModule_Call(ctx, cmd_name, "!E");
+        ok = zap_tlv_error(out, msg, strlen(msg));
+    } else if (op_len == 4 && strncasecmp(op, "AUTH", 4) == 0) {
+        ok = handle_zap_auth(ctx, args, argc, out, &status);
     } else {
-        ValkeyModuleString **rm_args = (ValkeyModuleString **)malloc(sizeof(ValkeyModuleString *) * argc);
-        if (rm_args) {
-            for (uint32_t i = 0; i < argc; i++) {
-                rm_args[i] = ValkeyModule_CreateString(ctx, (const char *)args[i].ptr, args[i].len);
-            }
-            reply = ValkeyModule_Call(ctx, cmd_name, "v!E", rm_args, (size_t)argc);
-            for (uint32_t i = 0; i < argc; i++) {
-                ValkeyModule_FreeString(ctx, rm_args[i]);
-            }
-            free(rm_args);
-        }
+        ok = call_native(ctx, op, op_len, args, argc, out, &status);
     }
-
-    if (!reply) {
-        status = 500;
-        const char *msg = "command execution failed";
-        zap_tlv_error(&out, msg, strlen(msg));
-    } else {
-        if (ValkeyModule_CallReplyType(reply) == VALKEYMODULE_REPLY_ERROR) {
-            status = 400;
-        }
-        if (!encode_reply_tlv(reply, &out, 0)) {
-            zap_buf_free(&out);
-            status = 500;
-            const char *msg = "failed to encode binary reply";
-            zap_tlv_error(&out, msg, strlen(msg));
-        }
-        ValkeyModule_FreeCallReply(reply);
-    }
-
     ValkeyModule_ThreadSafeContextUnlock(ctx);
-    free(args);
-
-    int ok = send_binary_response(ssl, status, out.data, (uint32_t)out.len);
-    zap_buf_free(&out);
-    return ok;
+    if (args != local) free(args);
+    if (!ok) return build_error(out, 500, "reply unavailable; command outcome unknown");
+    return status;
 }
 
 /* --------------------------------------------------------------------------
@@ -1010,7 +896,7 @@ static void *zap_conn_thread(void *arg) {
         uint8_t *frame = scratch;
         int heap_frame = 0;
         if (hdr.size > ZAP_CONN_SCRATCH_SIZE) {
-            frame = (uint8_t *)malloc(hdr.size);
+            frame = frame_resize(NULL, 0, hdr.size);
             if (!frame) break;
             heap_frame = 1;
         }
@@ -1018,13 +904,20 @@ static void *zap_conn_thread(void *arg) {
 
         size_t rem = hdr.size - ZAP_HEADER_SIZE;
         if (rem > 0 && !ssl_read_exact(ssl, frame + ZAP_HEADER_SIZE, rem)) {
-            if (heap_frame) free(frame);
+            if (heap_frame) frame_free(frame, hdr.size);
             break;
         }
 
-        int cont = handle_binary_frame(ssl, ctx, frame, &hdr);
-        if (heap_frame) free(frame);
-        if (!cont) break;
+        zap_buf_t out;
+        zap_buf_init(&out);
+        uint32_t status = dispatch_binary_frame(ctx, frame, &hdr, &out);
+        /* Neither the GIL nor the input buffer survives a slow socket write. */
+        if (heap_frame) frame_free(frame, hdr.size);
+        if (status == 0) {
+            zap_buf_free(&out);
+            break;
+        }
+        if (!send_binary_response(ssl, status, &out) || hdr.msg_type != ZAP_MSG_KV_BIN) break;
     }
 
     ValkeyModule_FreeThreadSafeContext(ctx);
@@ -1035,6 +928,12 @@ static void *zap_conn_thread(void *arg) {
 
 done:
     pthread_mutex_lock(&zap_conn_mu);
+    /* The prior worker has already dropped this mutex for the last time.
+     * Never wait for a worker that can still need the engine lock. */
+    if (zap_has_finished && pthread_join(zap_finished, NULL) != 0)
+        zap_join_failed = 1;
+    zap_finished = pthread_self();
+    zap_has_finished = 1;
     zap_active_conns--;
     pthread_mutex_unlock(&zap_conn_mu);
     return NULL;
@@ -1056,7 +955,7 @@ static void *zap_listener_thread(void *arg) {
         }
 
         pthread_mutex_lock(&zap_conn_mu);
-        if (zap_active_conns >= ZAP_MAX_CONNS) {
+        if (!zap_running || zap_join_failed || zap_active_conns >= ZAP_MAX_CONNS) {
             pthread_mutex_unlock(&zap_conn_mu);
             close(client_fd);
             continue;
@@ -1076,7 +975,6 @@ static void *zap_listener_thread(void *arg) {
 
         pthread_attr_t attr;
         pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         pthread_attr_setstacksize(&attr, ZAP_THREAD_STACK_SIZE);
         pthread_t tid;
         if (pthread_create(&tid, &attr, zap_conn_thread, carg) != 0) {
@@ -1131,8 +1029,22 @@ static void resolve_tls_defaults(void) {
 }
 
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
-    if (ValkeyModule_Init(ctx, "zap", 2, VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR)
+    if (ValkeyModule_Init(ctx, "zap", 3, VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
+
+    /* An older engine cannot enforce native write fences. Reject it before
+     * opening a listener, even if its module ABI version matches. */
+    if (!ValkeyModule_CallArgv) return VALKEYMODULE_ERR;
+    ValkeyModuleString *check = ValkeyModule_CreateString(ctx, "PING", 4);
+    if (!check) return VALKEYMODULE_ERR;
+    int compatible = ValkeyModule_CallArgv(ctx, &check, 1, VALKEYMODULE_CALL_ARGV_DRY_RUN |
+                                          VALKEYMODULE_CALL_ARGV_DIRECT_STRINGS |
+                                          VALKEYMODULE_CALL_ARGV_ENFORCE_FENCES, NULL, NULL);
+    ValkeyModule_FreeString(ctx, check);
+    if (compatible != VALKEYMODULE_OK) {
+        ValkeyModule_Log(ctx, "warning", "zap: KV engine lacks native write fences");
+        return VALKEYMODULE_ERR;
+    }
 
     zap_port = ZAP_DEFAULT_PORT;
     snprintf(zap_bind, sizeof(zap_bind), "0.0.0.0");
@@ -1312,15 +1224,28 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 }
 
 int ValkeyModule_OnUnload(ValkeyModuleCtx *ctx) {
+    /* OnUnload holds the main engine lock. Refuse while there is work,
+     * leaving the listener intact so clients can finish normally. */
+    pthread_mutex_lock(&zap_conn_mu);
+    if (zap_active_conns != 0 || zap_join_failed) {
+        pthread_mutex_unlock(&zap_conn_mu);
+        ValkeyModule_Log(ctx, "warning", "zap: drain connections before unloading");
+        return VALKEYMODULE_ERR;
+    }
     zap_running = 0;
+    pthread_mutex_unlock(&zap_conn_mu);
+    if (zap_server_fd >= 0) shutdown(zap_server_fd, SHUT_RDWR);
+    if (zap_thread_started) {
+        if (pthread_join(zap_thread, NULL) != 0) return VALKEYMODULE_ERR;
+        zap_thread_started = 0;
+    }
+    if (zap_has_finished) {
+        if (pthread_join(zap_finished, NULL) != 0) return VALKEYMODULE_ERR;
+        zap_has_finished = 0;
+    }
     if (zap_server_fd >= 0) {
-        shutdown(zap_server_fd, SHUT_RDWR);
         close(zap_server_fd);
         zap_server_fd = -1;
-    }
-    if (zap_thread_started) {
-        pthread_join(zap_thread, NULL);
-        zap_thread_started = 0;
     }
     if (zap_ssl_ctx) {
         SSL_CTX_free(zap_ssl_ctx);

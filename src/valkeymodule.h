@@ -942,6 +942,12 @@ typedef void (*ValkeyModuleUserChangedFunc)(uint64_t client_id, void *privdata);
 /* Not supported by ValkeyModule_CallArgv; reserved for internal use. */
 #define VALKEYMODULE_CALL_ARGV_ALLOW_BLOCK (1 << 11)
 #define VALKEYMODULE_CALL_ARGV_REPLY_EXACT (1 << 12)
+/* Enforce the server's replica and persistence gates for native calls
+ * without treating control commands as a script. CallArgv only. */
+#define VALKEYMODULE_CALL_ARGV_ENFORCE_FENCES (1 << 13)
+/* Allow direct string callbacks for GET/MGET. Raw RESP consumers and
+ * incomplete handler tables continue to use the regular reply path. */
+#define VALKEYMODULE_CALL_ARGV_DIRECT_STRINGS (1 << 14)
 
 /* Type definitions for implementing scripting engines modules. */
 typedef void ValkeyModuleScriptingEngineCtx;

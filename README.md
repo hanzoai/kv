@@ -30,7 +30,7 @@
 - **Streams** -- append-only log data structure for event sourcing
 - **Cluster mode** -- horizontal scaling with automatic sharding
 - **Modules** -- extensible plugin system for custom data structures
-- **ZAP native** -- built-in [ZAP binary protocol](https://github.com/luxfi/zap) on port 9653 (17x faster than JSON-RPC)
+- **ZAP native** — typed binary KV frames over post-quantum mutual TLS on port 9653
 - **Multi-arch** -- linux/amd64 and linux/arm64
 
 ## Quick Start
@@ -121,38 +121,50 @@ kv-server --port 6379 --maxmemory 256mb --appendonly yes
 
 ## ZAP Binary Protocol
 
-Hanzo KV speaks [ZAP](https://github.com/luxfi/zap) natively on port **9653**
-via the module in `modules/zap` — no sidecar needed. ZAP is a zero-copy binary
-protocol that's 17x faster than JSON-RPC with 11x less memory usage.
+Hanzo KV serves binary ZAP v1 messages of type `ZAP_MSG_KV_BIN` (302) on
+port **9653** over mutually authenticated TLS 1.3 with ML-KEM-1024 and
+ML-DSA identities. Each frame carries a database index, a command and
+length-prefixed binary arguments. A reply contains a status and one typed
+value. The wire layout is in [zap_protocol.h](modules/zap/zap_protocol.h).
 
-`ghcr.io/hanzoai/kv:9.1.0` ships with `/usr/lib/kv/modules/zap.so` compiled
-into the image and enabled by default on port **9653**.
+The engine supplies GET and MGET results directly to typed callbacks. Other
+commands use the engine's reply dispatcher. Both paths fill the outgoing
+frame once. Each worker starts with 4 KiB of receive space and 512 bytes of
+inline reply space. The process shares a 32 MiB budget for dynamically
+allocated request and response frames. The maximum individual frame is
+16 MiB. These figures exclude TLS, thread stacks and the engine's dataset.
 
-### Configure ZAP
+Deploy the engine and `/usr/lib/kv/modules/zap.so` together from a single
+verified `oci.hanzo.ai/hanzoai/kv` image digest. The module checks engine
+support for write fences and direct string replies before listening.
+Remove any older module override when rolling to that image. Roll back the
+pair together. A lost reply can leave a write's outcome unknown. Check the
+application state before retrying a non-idempotent operation.
 
-When running from source or customizing the port:
+### Build and verify
+
+Build from a recursive checkout with the pinned `deps` submodule,
+OpenSSL 3.5 or later and Go 1.27. The integration test starts a private
+server with temporary test certificates.
 
 ```bash
-# Build module
-make -C modules/zap
-
-# Load with default port (9653, or KV_ZAP_PORT env var):
-kv-server --loadmodule /usr/lib/kv/modules/zap.so
-
-# Or override the port on the CLI (use PORT <n>; or --port / --port= in kv.conf or MODULE LOAD):
-kv-server --loadmodule /usr/lib/kv/modules/zap.so PORT 9653
-# In kv.conf:
-#   loadmodule /usr/lib/kv/modules/zap.so --port=9653
+make BUILD_TLS=yes
+make -C modules/zap all test
+(
+  cd cmd/kvha || exit 1
+  go test -race -run '^TestNativeZAPModulePurePQmTLS$' .
+  GODEBUG=tlsauth=pq go test -run '^$' -bench '^BenchmarkNativeZAP$' -count=5 .
+)
 ```
 
-### ZAP Operations
+To start a local server with an existing service identity, set
+`HANZO_PQ_TLS_DIR` to a directory containing the trust bundle and the
+service certificate and key. Bind the service to loopback for a local test.
 
-| Path | Body | Description |
-|------|------|-------------|
-| `/get` | `{"key":"mykey"}` | GET a key |
-| `/set` | `{"key":"mykey","value":"myval"}` | SET a key |
-| `/del` | `{"key":"mykey"}` | DEL a key |
-| `/cmd` | `{"cmd":"PING","args":[]}` | Execute any command |
+```bash
+./src/kv-server --port 0 --unixsocket /tmp/kv-local.sock \
+  --loadmodule ./modules/zap/zap.so BIND 127.0.0.1 PORT 9653
+```
 
 ### Module API
 
@@ -177,7 +189,7 @@ int KVModule_OnLoad(KVModuleCtx *ctx, KVModuleString **argv, int argc) {
 | Go | [hanzokv/go](https://github.com/hanzokv/go) | `go get github.com/hanzokv/go/v9` |
 | Node.js | [hanzokv/js](https://github.com/hanzokv/js) | `npm install @hanzo/kv` |
 
-Any RESP client library will also work.
+RESP clients require the separately configured compatibility listener.
 
 ## Documentation
 

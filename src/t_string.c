@@ -342,17 +342,25 @@ void delexGenericCommand(client *c, int flag, robj *compare_value) {
     addReply(c, shared.cone);
 }
 
-int getGenericCommand(client *c) {
-    robj *o;
-
-    if ((o = lookupKeyReadOrReply(c, c->argv[1], shared.null[c->resp])) == NULL)
-        return C_OK;
-
-    if (checkType(c, o, OBJ_STRING)) {
-        return C_ERR;
+static void retainStringReply(client *c, ModuleStringReply *reply, robj *o) {
+    if (o) incrRefCount(o);
+    reply->values[reply->count++] = o;
+    /* Preserve large-reply command accounting without materializing RESP. */
+    if (server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold != -1) {
+        size_t len = o ? stringObjectLen(o) : 0;
+        c->net_output_bytes_curr_cmd += o ? digits10(len) + len + 5 : 5;
     }
+}
 
-    addReplyBulk(c, o);
+int getGenericCommand(client *c) {
+    robj *o = lookupKeyRead(c->db, c->argv[1]);
+    if (o && checkType(c, o, OBJ_STRING)) return C_ERR;
+    if (c->module_data && c->module_data->string_reply)
+        retainStringReply(c, c->module_data->string_reply, o);
+    else if (o)
+        addReplyBulk(c, o);
+    else
+        addReply(c, shared.null[c->resp]);
     return C_OK;
 }
 
@@ -571,20 +579,16 @@ void getrangeCommand(client *c) {
 }
 
 void mgetCommand(client *c) {
-    int j;
-
-    addReplyArrayLen(c, c->argc - 1);
-    for (j = 1; j < c->argc; j++) {
+    ModuleStringReply *reply = c->module_data ? c->module_data->string_reply : NULL;
+    if (!reply) addReplyArrayLen(c, c->argc - 1);
+    else if (server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold != -1)
+        c->net_output_bytes_curr_cmd += digits10(c->argc - 1) + 3;
+    for (int j = 1; j < c->argc; j++) {
         robj *o = lookupKeyRead(c->db, c->argv[j]);
-        if (o == NULL) {
-            addReplyNull(c);
-        } else {
-            if (o->type != OBJ_STRING) {
-                addReplyNull(c);
-            } else {
-                addReplyBulk(c, o);
-            }
-        }
+        if (o && o->type != OBJ_STRING) o = NULL;
+        if (reply) retainStringReply(c, reply, o);
+        else if (o) addReplyBulk(c, o);
+        else addReplyNull(c);
     }
 }
 

@@ -1371,7 +1371,17 @@ typedef struct ClientReplicationData {
     replicaCompressionState *repl_compression; /* Primary-side compression state for this link, or NULL for plaintext. */
 } ClientReplicationData;
 
+/* Owned by the synchronous CallArgv stack frame, never a network client.
+ * Retain references across call() so hooks run before module callbacks. */
+typedef struct ModuleStringReply {
+    robj **values;
+    size_t count;
+    int array;
+    robj *local[8];
+} ModuleStringReply;
+
 typedef struct ClientModuleData {
+    ModuleStringReply *string_reply;
     void *module_blocked_client;               /* Pointer to the ValkeyModuleBlockedClient associated with this
                                                 * client. This is set in case of module authentication before the
                                                 * unblocked client is reprocessed to handle reply callbacks. */

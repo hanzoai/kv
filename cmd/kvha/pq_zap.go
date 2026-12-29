@@ -76,7 +76,9 @@ type PQZAPGateway struct {
 	ln     net.Listener
 	logger *slog.Logger
 
-	closed    atomic.Bool
+	life      context.Context
+	cancel    context.CancelFunc
+	admission sync.Mutex // serialize handler registration with shutdown
 	fencedCnt atomic.Uint64
 	wg        sync.WaitGroup
 }
@@ -125,7 +127,10 @@ func NewPQZAPGateway(cfg PQZAPConfig) (*PQZAPGateway, error) {
 	}
 	pqLn := transport.WrapPurePQListener(rawLn, hardened)
 
+	life, cancel := context.WithCancel(context.Background())
 	return &PQZAPGateway{
+		life:   life,
+		cancel: cancel,
 		cfg:    cfg,
 		ln:     pqLn,
 		logger: logger,
@@ -150,10 +155,8 @@ func (g *PQZAPGateway) FencedCount() uint64 {
 
 // Serve accepts strict Pure-PQ mTLS 1.3 ZAP connections until ctx is canceled or Close is called.
 func (g *PQZAPGateway) Serve(ctx context.Context) error {
-	go func() {
-		<-ctx.Done()
-		_ = g.Close()
-	}()
+	stop := context.AfterFunc(ctx, func() { _ = g.Close() })
+	defer stop()
 
 	g.logger.Info("serving strict Pure-PQ mTLS 1.3 ZAP gateway",
 		"mode", "Pure-PQ mTLS 1.3 + MLKEM1024 + ML-DSA-65",
@@ -165,28 +168,39 @@ func (g *PQZAPGateway) Serve(ctx context.Context) error {
 	for {
 		conn, err := g.ln.Accept()
 		if err != nil {
-			if g.closed.Load() || errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
-				g.wg.Wait()
+			if g.life.Err() != nil || errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+				_ = g.Close()
 				return nil
 			}
 			g.logger.Warn("PQ ZAP accept error", "err", err)
 			continue
 		}
 
-		g.wg.Add(1)
-		go func(c net.Conn) {
-			defer g.wg.Done()
-			g.handleConn(ctx, c)
-		}(conn)
+		// Accept can succeed concurrently with Close. Never start a handler
+		// after shutdown has begun waiting for the last one.
+		g.admission.Lock()
+		if g.life.Err() != nil || ctx.Err() != nil {
+			g.admission.Unlock()
+			_ = conn.Close()
+			_ = g.Close()
+			return nil
+		}
+		g.wg.Go(func() { g.handleConn(g.life, conn) })
+		g.admission.Unlock()
 	}
 }
 
 // Close shuts down the PQ ZAP listener and waits for active proxy handlers to exit.
 func (g *PQZAPGateway) Close() error {
-	if g.closed.Swap(true) {
-		return nil
+	var err error
+	g.admission.Lock()
+	if g.life.Err() == nil {
+		g.cancel()
+		err = g.ln.Close()
 	}
-	return g.ln.Close()
+	g.admission.Unlock()
+	g.wg.Wait()
+	return err
 }
 
 func (g *PQZAPGateway) handleConn(ctx context.Context, conn net.Conn) {
@@ -199,10 +213,11 @@ func (g *PQZAPGateway) handleConn(ctx context.Context, conn net.Conn) {
 	}
 
 	hsCtx, cancel := context.WithTimeout(ctx, g.cfg.HandshakeTimeout)
-	defer cancel()
 	_ = tc.SetDeadline(time.Now().Add(g.cfg.HandshakeTimeout))
-	if err := tc.HandshakeContext(hsCtx); err != nil {
-		g.logger.Warn("PQ ZAP TLS handshake rejected", "remote", conn.RemoteAddr().String(), "err", err)
+	hsErr := tc.HandshakeContext(hsCtx)
+	cancel()
+	if hsErr != nil {
+		g.logger.Warn("PQ ZAP TLS handshake rejected", "remote", conn.RemoteAddr().String(), "err", hsErr)
 		return
 	}
 	_ = tc.SetDeadline(time.Time{})
@@ -250,6 +265,19 @@ func (g *PQZAPGateway) handleConn(ctx context.Context, conn net.Conn) {
 	}
 	defer backend.Close()
 
+	// DialContext stops watching ctx once it returns. Interrupt both copy
+	// directions on shutdown, even when a TLS writer is waiting on its peer.
+	// Ordinary client EOF still takes the half-close path below.
+	stop := context.AfterFunc(ctx, func() {
+		_ = tc.NetConn().Close()
+		if bc, ok := backend.(*tls.Conn); ok {
+			_ = bc.NetConn().Close()
+		} else {
+			_ = backend.Close()
+		}
+	})
+	defer stop()
+
 	var proxyWG sync.WaitGroup
 	proxyWG.Add(1)
 	go func() {
@@ -257,9 +285,15 @@ func (g *PQZAPGateway) handleConn(ctx context.Context, conn net.Conn) {
 		bufPtr := pqZAPCopyBufPool.Get().(*[]byte)
 		defer pqZAPCopyBufPool.Put(bufPtr)
 		_, _ = io.CopyBuffer(backend, tc, *bufPtr)
-		if tcpConn, ok := backend.(*net.TCPConn); ok {
-			_ = tcpConn.CloseWrite()
+		// Propagate client EOF through both TLS and TCP. The native module
+		// retains a worker until it sees EOF. Preserve the response direction
+		// for clients that half-close after their final request.
+		if writer, ok := backend.(interface{ CloseWrite() error }); ok {
+			if writer.CloseWrite() == nil {
+				return
+			}
 		}
+		_ = backend.Close()
 	}()
 
 	bufPtr := pqZAPCopyBufPool.Get().(*[]byte)

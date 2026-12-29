@@ -546,7 +546,8 @@ void moduleCreateContext(ValkeyModuleCtx *out_ctx, ValkeyModule *module, int ctx
 int moduleVerifyResourceName(const char *name);
 
 int moduleCallArgv(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc, int flags, const ValkeyModuleReplyHandlers *resp_handlers, void *reply_ctx);
-static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv, int argc, int flags, sds *error, int *would_block);
+static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv, int argc, int flags, sds *error,
+                                    int *would_block, ModuleStringReply *strings);
 static void moduleDefragGlobalsUnlink(listNode *ln);
 
 /* --------------------------------------------------------------------------
@@ -6744,7 +6745,7 @@ ValkeyModuleCallReply *VM_Call(ValkeyModuleCtx *ctx, const char *cmdname, const 
     va_end(ap);
 
     c = moduleAllocTempClient();
-    moduleCallCommandHelper(ctx, c, argv, argc, flags, &reply_error_msg, NULL);
+    moduleCallCommandHelper(ctx, c, argv, argc, flags, &reply_error_msg, NULL, NULL);
 
     if (errno == 0) {
         if (!c->flag.blocked) {
@@ -6781,10 +6782,15 @@ ValkeyModuleCallReply *VM_Call(ValkeyModuleCtx *ctx, const char *cmdname, const 
     return reply;
 }
 
+/* Protected by the module GIL. Worker threads cannot run evictions or
+ * manipulate the main event loop. Coalesce requests until the pipe drains. */
+static int module_eviction_requested;
+
 /* Helper function that supports VM_Call and VM_CallArgv.
  * If supplied, would_block reports infrastructure blocking separately from
  * command errors without changing the legacy VM_Call reply behavior. */
-static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv, int argc, int flags, sds *error, int *would_block) {
+static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv, int argc, int flags, sds *error,
+                                    int *would_block, ModuleStringReply *strings) {
     sds reply_error_msg = NULL;
     int replicate = 0;             /* Replicate this command? */
     int error_as_call_replies = 0; /* return errors as ValkeyModuleCallReply object */
@@ -6871,6 +6877,13 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
     }
 
     cmd_flags = getCommandFlags(c);
+    const int native_fences = flags & VALKEYMODULE_CALL_ARGV_ENFORCE_FENCES;
+    if (native_fences && ((server.loading && !server.async_loading && !(cmd_flags & CMD_LOADING)) ||
+                          (server.async_loading && (cmd_flags & CMD_NO_ASYNC_LOADING)))) {
+        errno = EBUSY;
+        if (error_as_call_replies) reply_error_msg = sdsdup(objectGetVal(shared.loadingerr));
+        goto cleanup;
+    }
 
     if (flags & VALKEYMODULE_CALL_ARGV_SCRIPT_MODE) {
         /* In script mode, commands with CMD_NOSCRIPT flag are normally forbidden.
@@ -6910,6 +6923,17 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
                  * Because it is only set on the main thread, in such case we will check
                  * the actual memory usage. */
                 oom_state = (getMaxmemoryState(NULL, NULL, NULL, NULL) == C_ERR);
+                if (native_fences && oom_state && server.maxmemory_policy != MAXMEMORY_NO_EVICTION &&
+                    !module_eviction_requested) {
+                    /* A native-only server might never see a processCommand()
+                     * to trigger the next eviction cycle. A full non-blocking
+                     * pipe already guarantees a wakeup. */
+                    ssize_t written;
+                    do {
+                        written = write(server.module_pipe[1], "A", 1);
+                    } while (written < 0 && errno == EINTR);
+                    module_eviction_requested = written == 1 || (written < 0 && errno == EAGAIN);
+                }
             } else {
                 oom_state = server.pre_command_oom_state;
             }
@@ -7014,8 +7038,9 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
         }
     }
 
-    /* Script mode tests */
-    if (flags & VALKEYMODULE_CALL_ARGV_SCRIPT_MODE) {
+    /* Native command transports use the same write fences as scripts.
+     * They may also issue control commands that are not legal in scripts. */
+    if (flags & (VALKEYMODULE_CALL_ARGV_SCRIPT_MODE | VALKEYMODULE_CALL_ARGV_ENFORCE_FENCES)) {
         /* A write command, on an RO command or an RO script is rejected ASAP.
          * Note: For scripts, we consider may-replicate commands as write commands.
          * This also makes it possible to allow read-only scripts to be run during
@@ -7028,13 +7053,26 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
 
         /* If the script already made a modification to the dataset, we can't
          * fail it on unpredictable error state. */
-        if ((is_running_script && !scriptIsWriteDirty() && cmd_flags & CMD_WRITE) ||
-            (!is_running_script && cmd_flags & CMD_WRITE)) {
-            /* on script mode, if a command is a write command,
-             * We will not run it if we encounter disk error
-             * or we do not have enough replicas */
+        int write = cmd_flags & CMD_WRITE;
+        /* A legacy script has no declared read-only contract. Include it
+         * even when the engine cannot derive CMD_WRITE before execution. */
+        if (native_fences && c->cmd->group == COMMAND_GROUP_SCRIPTING && (cmd_flags & CMD_MAY_REPLICATE)) write = 1;
+        /* Match processCommand: PING surfaces persistence errors even though
+         * it is not a mutation. Do not apply replica write-only gates to it. */
+        if (native_fences && c->cmd->proc == pingCommand) {
+            int deny = writeCommandsDeniedByDiskError();
+            if (deny != DISK_ERROR_TYPE_NONE) {
+                errno = ESPIPE;
+                if (error_as_call_replies) reply_error_msg = writeCommandsGetDiskErrorMessage(deny);
+                goto cleanup;
+            }
+        }
+        if (write && (!is_running_script || !scriptIsWriteDirty())) {
+            /* Refuse writes on a disk error or without enough healthy replicas. */
 
-            if (!checkGoodReplicasStatus()) {
+            if (!checkGoodReplicasStatus() ||
+                (native_fences && !server.primary_host && server.repl_min_replicas_to_write &&
+                 !server.repl_min_replicas_max_lag)) {
                 errno = ESPIPE;
                 if (error_as_call_replies) {
                     reply_error_msg = sdsdup(objectGetVal(shared.noreplicaserr));
@@ -7043,7 +7081,7 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
             }
 
             int deny_write_type = writeCommandsDeniedByDiskError();
-            int obey_client = (server.current_client && mustObeyClient(server.current_client));
+            int obey_client = !native_fences && server.current_client && mustObeyClient(server.current_client);
 
             if (deny_write_type != DISK_ERROR_TYPE_NONE && !obey_client) {
                 errno = ESPIPE;
@@ -7053,7 +7091,7 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
                 goto cleanup;
             }
 
-            if (server.primary_host && server.repl_replica_ro && !obey_client) {
+            if (server.primary_host && (native_fences || server.repl_replica_ro) && !obey_client) {
                 errno = ESPIPE;
                 if (error_as_call_replies) {
                     reply_error_msg = sdsdup(objectGetVal(shared.roreplicaerr));
@@ -7115,10 +7153,22 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
         if (!(flags & VALKEYMODULE_CALL_ARGV_NO_AOF)) call_flags |= CMD_CALL_PROPAGATE_AOF;
         if (!(flags & VALKEYMODULE_CALL_ARGV_NO_REPLICAS)) call_flags |= CMD_CALL_PROPAGATE_REPL;
     }
+    /* Choose the sink only after filters, lookup, arity and admission.
+     * Both readers are synchronous. A wrong-type error still uses the
+     * ordinary engine error path, with no captured values. */
+    if (strings && (c->cmd->proc == getCommand || c->cmd->proc == mgetCommand)) {
+        initClientModuleData(c);
+        strings->array = c->cmd->proc == mgetCommand;
+        size_t n = c->argc - 1;
+        strings->values = n <= sizeof(strings->local) / sizeof(*strings->local)
+                              ? strings->local : zmalloc(n * sizeof(robj *));
+        c->module_data->string_reply = strings;
+    }
     /* Mirror processInputBuffer: set pending_command so that if the command
      * blocks on keys, unblockClientOnKey will reprocess it on unblock. */
     c->flag.pending_command = 1;
     call(c, call_flags);
+    if (strings && strings->values) c->module_data->string_reply = NULL;
 
     /* Propagate database changes from the temporary client back to the context client
      * when running in script mode to make next commands execute in the correct db */
@@ -7230,6 +7280,13 @@ cleanup:
  *     ACL checks (format specifier: "C").
  *   * `VALKEYMODULE_CALL_ARGV_SCRIPT_MODE`: Mark the call as coming from script
  *     execution (format specifier: "S").
+ *   * `VALKEYMODULE_CALL_ARGV_ENFORCE_FENCES`: Apply the replica, stale data
+ *     and persistence checks to a native command without enabling script mode.
+ *     This flag is available only to CallArgv.
+ *   * `VALKEYMODULE_CALL_ARGV_DIRECT_STRINGS`: Deliver GET/MGET from retained
+ *     string objects when bulk, null and array callbacks are present. The
+ *     caller must consume strings during each callback. A raw RESP callback
+ *     keeps the regular reply path.
  *   * `VALKEYMODULE_CALL_ARGV_NO_WRITES`: Disallow write commands in this call
  *     (format specifier: "W").
  *   * `VALKEYMODULE_CALL_ARGV_ERRORS_AS_REPLIES`: Deliver command and validation
@@ -7287,6 +7344,8 @@ int VM_CallArgv(ValkeyModuleCtx *ctx,
                                 VALKEYMODULE_CALL_ARGV_RESP_AUTO |
                                 VALKEYMODULE_CALL_ARGV_RUN_AS_USER |
                                 VALKEYMODULE_CALL_ARGV_SCRIPT_MODE |
+                                VALKEYMODULE_CALL_ARGV_ENFORCE_FENCES |
+                                VALKEYMODULE_CALL_ARGV_DIRECT_STRINGS |
                                 VALKEYMODULE_CALL_ARGV_NO_WRITES |
                                 VALKEYMODULE_CALL_ARGV_ERRORS_AS_REPLIES |
                                 VALKEYMODULE_CALL_ARGV_RESPECT_DENY_OOM |
@@ -7302,6 +7361,28 @@ int VM_CallArgv(ValkeyModuleCtx *ctx,
     }
     if (flags & VALKEYMODULE_CALL_ARGV_DRY_RUN) flags |= VALKEYMODULE_CALL_ARGV_ERRORS_AS_REPLIES;
     return moduleCallArgv(ctx, argv, argc, flags, resp_handlers, reply_ctx);
+}
+
+static void deliverModuleStrings(ModuleStringReply *r, const ValkeyModuleReplyHandlers *h, void *ctx) {
+    if (r->array) h->arrayStart(ctx, r->count);
+    for (size_t i = 0; i < r->count; ++i) {
+        robj *o = r->values[i];
+        if (!o) {
+            h->nullBulkString(ctx);
+            continue;
+        }
+        if (o->encoding == OBJ_ENCODING_INT) {
+            char buf[32];
+            size_t len = ll2string(buf, sizeof(buf), (long)objectGetVal(o));
+            h->bulkString(ctx, buf, len);
+        } else {
+            sds value = objectGetVal(o);
+            h->bulkString(ctx, value, sdslen(value));
+        }
+        decrRefCount(o);
+    }
+    if (r->array) h->arrayEnd(ctx);
+    if (r->values != r->local) zfree(r->values);
 }
 
 /* Internal implementation, including asynchronous calls that are not public. */
@@ -7320,7 +7401,12 @@ int moduleCallArgv(ValkeyModuleCtx *ctx,
     c = moduleAllocTempClient();
     c->flag.argv_borrowed = 1;
     int would_block = 0;
-    moduleCallCommandHelper(ctx, c, argv, argc, flags, &reply_error_msg, &would_block);
+    ModuleStringReply strings = {.values = NULL, .count = 0};
+    int direct = (flags & VALKEYMODULE_CALL_ARGV_DIRECT_STRINGS) && resp_handlers &&
+                 !resp_handlers->onRespAvailable && resp_handlers->bulkString && resp_handlers->nullBulkString &&
+                 resp_handlers->arrayStart && resp_handlers->arrayEnd && !(flags & (VALKEYMODULE_CALL_ARGV_RESP_3 |
+                 VALKEYMODULE_CALL_ARGV_RESP_AUTO | VALKEYMODULE_CALL_ARGV_ALLOW_BLOCK));
+    moduleCallCommandHelper(ctx, c, argv, argc, flags, &reply_error_msg, &would_block, direct ? &strings : NULL);
     if (would_block) {
         if ((flags & VALKEYMODULE_CALL_ARGV_ERRORS_AS_REPLIES) && resp_handlers) {
             errno = EAGAIN;
@@ -7355,7 +7441,10 @@ int moduleCallArgv(ValkeyModuleCtx *ctx,
         }
 
         /* Successful dry run produces no reply. */
-        if (resp_handlers && (!(flags & VALKEYMODULE_CALL_ARGV_DRY_RUN) || c->bufpos || listLength(c->reply))) {
+        if (strings.count) {
+            errno = call_errno;
+            deliverModuleStrings(&strings, resp_handlers, reply_ctx);
+        } else if (resp_handlers && (!(flags & VALKEYMODULE_CALL_ARGV_DRY_RUN) || c->bufpos || listLength(c->reply))) {
             errno = call_errno;
             invokeReplyHandlers(ctx, c, resp_handlers, reply_ctx);
         }
@@ -14317,6 +14406,10 @@ void modulePipeReadable(aeEventLoop *el, int fd, void *privdata, int mask) {
     while (read(fd, buf, sizeof(buf)) == sizeof(buf));
 
     /* Handle event loop events if pipe was written from event loop API */
+    if (module_eviction_requested) {
+        module_eviction_requested = 0;
+        startEvictionTimeProc();
+    }
     eventLoopHandleOneShotEvents();
 }
 

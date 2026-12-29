@@ -16,7 +16,7 @@ LDFLAGS = -shared -lpthread $(OPENSSL_LIBS)
 
 all: zap.so
 
-zap.so: zap_module.c zap_protocol.h
+zap.so: zap_module.c zap_protocol.h ../../src/valkeymodule.h
 	$(CC) $(CFLAGS) -o $@ zap_module.c $(LDFLAGS)
 
 test: zap_module_test.c zap_module.c zap_protocol.h

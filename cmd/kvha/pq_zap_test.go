@@ -813,3 +813,181 @@ func TestPurePQ_MLKEM1024_MLDSA65_mTLS_GatewayAndKine(t *testing.T) {
 		t.Fatalf("BuildHanzodZAPStoreConfig(ECDSA) = %v, want transport.ErrPurePQRequired", err)
 	}
 }
+
+func gatewayTestTLS(t *testing.T) (*tls.Config, *tls.Config) {
+	t.Helper()
+	pki := generateMLDSA65PKI(t)
+	srv := &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    pki.caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	}
+	cli := transport.PurePQTLSConfig(&tls.Config{
+		RootCAs:      pki.caPool,
+		Certificates: []tls.Certificate{pki.clientCert},
+		ServerName:   "localhost",
+	})
+	return srv, cli
+}
+
+// The native module keeps a worker per TLS connection until the gateway
+// forwards the client EOF. Also preserve the last response on a half-close.
+func TestPQZAPGatewayForwardsTLSClientEOF(t *testing.T) {
+	srv, cli := gatewayTestTLS(t)
+	backend, err := tls.Listen("tcp", "127.0.0.1:0", transport.PurePQTLSConfig(srv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	gw, err := NewPQZAPGateway(PQZAPConfig{
+		ListenAddr:       "127.0.0.1:0",
+		BackendAddr:      backend.Addr().String(),
+		TLSConfig:        srv,
+		BackendTLSConfig: cli,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- gw.Serve(ctx) }()
+	defer func() { cancel(); _ = gw.Close(); <-done }()
+	conn, err := tls.Dial("tcp", gw.Addr().String(), cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	_ = conn.SetDeadline(deadline)
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	timer := time.AfterFunc(time.Until(deadline), func() { _ = backend.Close() })
+	defer timer.Stop()
+	peer, err := backend.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	_ = peer.SetDeadline(deadline)
+	got, err := io.ReadAll(peer)
+	if err != nil || string(got) != "ping" {
+		t.Fatalf("backend waiting for TLS EOF: got %q, err %v", got, err)
+	}
+	if _, err := peer.Write([]byte("pong")); err != nil {
+		t.Fatal(err)
+	}
+	var reply [4]byte
+	if _, err := io.ReadFull(conn, reply[:]); err != nil || string(reply[:]) != "pong" {
+		t.Fatalf("reply after half-close: got %q, err %v", reply, err)
+	}
+}
+
+// Keep both peers open until Serve and Close have returned. A listener-only
+// shutdown would hang on the idle stream or on the pending backend handshake.
+func TestPQZAPGatewayShutdown(t *testing.T) {
+	srv, cli := gatewayTestTLS(t)
+	for _, test := range []struct {
+		name                   string
+		cancel, plain, stalled bool
+	}{
+		{name: "close-active-tls"},
+		{name: "cancel-active-tcp", cancel: true, plain: true},
+		{name: "close-during-backend-handshake", stalled: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			backend, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer backend.Close()
+			cfg := PQZAPConfig{
+				ListenAddr:  "127.0.0.1:0",
+				BackendAddr: backend.Addr().String(),
+				TLSConfig:   srv,
+				DialTimeout: time.Minute,
+			}
+			if !test.plain {
+				cfg.BackendTLSConfig = cli
+			}
+			gw, err := NewPQZAPGateway(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- gw.Serve(ctx) }()
+			deadline := time.Now().Add(5 * time.Second)
+			// The next successful TLS connection proves Serve has accepted
+			// this first socket, which never sends its ClientHello.
+			idle, err := net.DialTimeout("tcp", gw.Addr().String(), time.Until(deadline))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer idle.Close()
+			conn, err := tls.DialWithDialer(&net.Dialer{Deadline: deadline}, "tcp", gw.Addr().String(), cli)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(deadline)
+			if _, err := conn.Write([]byte("ping")); err != nil {
+				t.Fatal(err)
+			}
+			_ = backend.SetDeadline(deadline)
+			peer, err := backend.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			_ = peer.SetDeadline(deadline)
+			if test.stalled {
+				// See the start of ClientHello, then withhold ServerHello.
+				if _, err := io.ReadFull(peer, make([]byte, 1)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if !test.plain {
+					peer = tls.Server(peer, transport.PurePQTLSConfig(srv))
+				}
+				var got [4]byte
+				if _, err := io.ReadFull(peer, got[:]); err != nil || string(got[:]) != "ping" {
+					t.Fatalf("backend got %q, err %v", got, err)
+				}
+			}
+
+			wait := func(ch <-chan error) {
+				t.Helper()
+				select {
+				case err := <-ch:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("gateway shutdown blocked on active connection")
+				}
+			}
+			if test.cancel {
+				cancel()
+			} else {
+				closed := make(chan error, 2)
+				for range 2 {
+					go func() { closed <- gw.Close() }()
+				}
+				wait(closed)
+				wait(closed)
+			}
+			wait(done)
+			for _, c := range []net.Conn{idle, conn, peer} {
+				_ = c.SetReadDeadline(time.Now().Add(time.Second))
+				if _, err := io.Copy(io.Discard, c); errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Errorf("connection to %v remained open", c.RemoteAddr())
+				}
+			}
+		})
+	}
+}

@@ -197,6 +197,32 @@ static ValkeyModuleCallReply *mock_call(ValkeyModuleCtx *ctx, const char *cmd, c
     return (ValkeyModuleCallReply *)r;
 }
 
+static int mock_supports_fences = 1;
+
+static int mock_call_argv(ValkeyModuleCtx *ctx, ValkeyModuleString **args, int argc,
+                          int flags, const ValkeyModuleReplyHandlers *handlers, void *opaque) {
+    assert(argc > 0);
+    assert(flags & VALKEYMODULE_CALL_ARGV_ENFORCE_FENCES);
+    assert(flags & VALKEYMODULE_CALL_ARGV_DIRECT_STRINGS);
+    if (!mock_supports_fences) return VALKEYMODULE_ERR;
+    if (flags & VALKEYMODULE_CALL_ARGV_DRY_RUN) return VALKEYMODULE_OK;
+    assert(flags & VALKEYMODULE_CALL_ARGV_REPLICATE);
+    assert(flags & VALKEYMODULE_CALL_ARGV_RESPECT_DENY_OOM);
+    assert(flags & VALKEYMODULE_CALL_ARGV_ERRORS_AS_REPLIES);
+    assert(handlers && handlers->version == VALKEYMODULE_REPLY_HANDLERS_VERSION);
+    const char *cmd = ((MockStr *)args[0])->data;
+    MockReply *r = (MockReply *)mock_call(ctx, cmd, "v", (MockStr **)(args + 1), (size_t)argc - 1);
+    switch (r->type) {
+    case VALKEYMODULE_REPLY_NULL: handlers->null(opaque); break;
+    case VALKEYMODULE_REPLY_INTEGER: handlers->integer(opaque, r->integer); break;
+    case VALKEYMODULE_REPLY_STRING: handlers->bulkString(opaque, r->str, r->len); break;
+    case VALKEYMODULE_REPLY_ERROR: handlers->error(opaque, r->str, r->len); break;
+    default: assert(0);
+    }
+    mock_free_reply((ValkeyModuleCallReply *)r);
+    return VALKEYMODULE_OK;
+}
+
 static void mock_set_attribs(ValkeyModuleCtx *ctx, const char *name, int ver, int apiver) {
     (void)ctx; (void)name; (void)ver; (void)apiver;
 }
@@ -214,6 +240,7 @@ static int mock_get_api(const char *name, void *pp) {
     else if (strcmp(name, "ValkeyModule_ThreadSafeContextUnlock") == 0) *fn = (void *)mock_ts_unlock;
     else if (strcmp(name, "ValkeyModule_SelectDb") == 0) *fn = (void *)mock_select_db;
     else if (strcmp(name, "ValkeyModule_Call") == 0) *fn = (void *)mock_call;
+    else if (strcmp(name, "ValkeyModule_CallArgv") == 0) *fn = (void *)mock_call_argv;
     else if (strcmp(name, "ValkeyModule_CallReplyType") == 0) *fn = (void *)mock_reply_type;
     else if (strcmp(name, "ValkeyModule_CallReplyStringPtr") == 0) *fn = (void *)mock_reply_str;
     else if (strcmp(name, "ValkeyModule_CallReplyInteger") == 0) *fn = (void *)mock_reply_int;
@@ -239,6 +266,7 @@ static void wire_mock_valkey_api(void) {
     ValkeyModule_ThreadSafeContextUnlock = mock_ts_unlock;
     ValkeyModule_SelectDb = mock_select_db;
     ValkeyModule_Call = mock_call;
+    ValkeyModule_CallArgv = mock_call_argv;
     ValkeyModule_CallReplyType = mock_reply_type;
     ValkeyModule_CallReplyStringPtr = mock_reply_str;
     ValkeyModule_CallReplyInteger = mock_reply_int;
@@ -366,7 +394,65 @@ static int gen_mldsa65_pki(const char *dir) {
     return 1;
 }
 
+static void test_response_buffer(void) {
+    zap_buf_t b;
+    zap_buf_init(&b);
+    zap_reply_t r = {.buf = &b, .status = 200};
+    reply_map(&r, 1);
+    reply_string(&r, "key", 3);
+    reply_array(&r, 3);
+    reply_integer(&r, -2);
+    reply_null(&r);
+    reply_error(&r, "ERR", 3);
+    reply_end(&r);
+    reply_end(&r);
+    assert(b.data == b.small && r.depth == 0 && !r.failed && r.status == 200);
+    const uint8_t expected[] = {
+        ZAP_VAL_ARRAY, 2, 0, 0, 0, ZAP_VAL_STRING, 3, 0, 0, 0, 'k', 'e', 'y',
+        ZAP_VAL_ARRAY, 3, 0, 0, 0, ZAP_VAL_INT64, 254, 255, 255, 255, 255, 255, 255, 255,
+        ZAP_VAL_NULL, ZAP_VAL_ERROR, 3, 0, 0, 0, 'E', 'R', 'R'
+    };
+    assert(b.len == ZAP_REPLY_PREFIX + sizeof(expected));
+    assert(!memcmp(b.data + ZAP_REPLY_PREFIX, expected, sizeof(expected)));
+    uint8_t ref[512];
+    uint32_t size = zap_write_response(ref, sizeof(ref), 200, expected, sizeof(expected));
+    assert(zap_write_response(b.data, b.cap, 200, b.data + ZAP_REPLY_PREFIX, sizeof(expected)) == size);
+    assert(!memcmp(ref, b.data, size));
+    zap_buf_free(&b);
+    reply_error(&r, "ERR", 3);
+    assert(r.status == 400);
+    zap_buf_free(&b);
+    char large[1025] = {0};
+    reply_string(&r, large, sizeof(large));
+    assert(b.data != b.small && b.len == ZAP_REPLY_PREFIX + 5 + sizeof(large));
+    assert(b.data[ZAP_REPLY_PREFIX] == ZAP_VAL_STRING);
+    assert(!memcmp(b.data + ZAP_REPLY_PREFIX + 5, large, sizeof(large)));
+    assert(!zap_buf_reserve(&b, ZAP_MAX_FRAME));
+    zap_buf_free(&b);
+    assert(atomic_load(&zap_frame_bytes) == 0);
+    assert(zap_buf_reserve(&b, 65536 + 5));
+    assert(b.cap == 65584); /* An aligned 64 KiB value should not cost 128 KiB. */
+    assert(atomic_load(&zap_frame_bytes) == b.cap);
+    assert(zap_buf_reserve(&b, ZAP_MAX_FRAME - ZAP_REPLY_PREFIX));
+    assert(atomic_load(&zap_frame_bytes) == ZAP_MAX_FRAME);
+    void *input = frame_resize(NULL, 0, ZAP_MAX_FRAME);
+    assert(input && atomic_load(&zap_frame_bytes) == ZAP_FRAME_HEAP_LIMIT);
+    assert(frame_resize(NULL, 0, 1) == NULL);
+    assert(build_error(&b, 500, "outcome unknown") == 500 && b.data == b.small);
+    assert(atomic_load(&zap_frame_bytes) == ZAP_MAX_FRAME);
+    frame_free(input, ZAP_MAX_FRAME);
+    assert(atomic_load(&zap_frame_bytes) == 0);
+    zap_buf_free(&b);
+    reply_attribute(&r, 1);
+    assert(r.failed);
+    r.failed = 0;
+    for (int i = 0; i <= ZAP_MAX_RECURSION_DEPTH; i++) reply_array(&r, 1);
+    assert(r.failed);
+    zap_buf_free(&b);
+}
+
 int main(void) {
+    test_response_buffer();
     wire_mock_valkey_api();
     void *fake_ctx_slots[1] = { (void *)mock_get_api };
     ValkeyModuleCtx *fake_ctx = (ValkeyModuleCtx *)fake_ctx_slots;
@@ -395,6 +481,9 @@ int main(void) {
     setenv("KV_ZAP_BIND", "127.0.0.1", 1);
     setenv("KV_ZAP_PORT", port_s, 1);
 
+    mock_supports_fences = 0;
+    assert(ValkeyModule_OnLoad(fake_ctx, NULL, 0) == VALKEYMODULE_ERR);
+    mock_supports_fences = 1;
     assert(ValkeyModule_OnLoad(fake_ctx, NULL, 0) == VALKEYMODULE_OK);
 
     /* 3. Pure-PQ mTLS 1.3 client handshake + PING / SET / GET / DEL */
@@ -424,6 +513,9 @@ int main(void) {
     SSL *ssl = SSL_new(cctx);
     assert(SSL_set_fd(ssl, fd) == 1);
     assert(SSL_connect(ssl) == 1);
+    /* A failed live unload must leave this session fully usable. */
+    assert(ValkeyModule_OnUnload(fake_ctx) == VALKEYMODULE_ERR);
+    assert(zap_running && zap_thread_started && zap_ssl_ctx);
     assert(SSL_version(ssl) == TLS1_3_VERSION);
 
     /* PING */
@@ -487,7 +579,16 @@ int main(void) {
     close(pfd);
     assert(pn <= 0 || memcmp(pbuf, "HTTP/", 5) != 0);
 
+    for (int remaining = 2000; remaining > 0; remaining--) {
+        pthread_mutex_lock(&zap_conn_mu);
+        int drained = zap_active_conns == 0;
+        pthread_mutex_unlock(&zap_conn_mu);
+        if (drained) break;
+        struct timespec nap = {.tv_nsec = 1000000};
+        nanosleep(&nap, NULL);
+    }
     assert(ValkeyModule_OnUnload(fake_ctx) == VALKEYMODULE_OK);
+    assert(!zap_running && !zap_thread_started && !zap_has_finished && !zap_ssl_ctx);
     assert(mock_unlocked_calls == 0);
     assert(mock_gil_locks >= 3 && mock_gil_locks == mock_gil_unlocks);
 

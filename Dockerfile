@@ -28,6 +28,7 @@ RUN --mount=type=secret,id=gh_token \
     fi; \
     go mod download && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/hanzo-kv-ha . && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go test -mod=readonly -trimpath -c -o /out/zap-interop zap_module_interop_test.go && \
     rm -rf /go/pkg/mod
 
 # Stage 2: Build Hanzo KV C server and native ZAP module
@@ -50,6 +51,12 @@ RUN make -j"$(nproc)" BUILD_TLS=yes OPTIMIZATION="-O2" PREFIX=/usr/local install
  && make -C modules/zap \
  && mkdir -p /usr/lib/kv/modules \
  && install -m 0755 modules/zap/zap.so /usr/lib/kv/modules/zap.so
+
+# Exercise the installed server, module and gateway on the target architecture
+# with ephemeral test identities. The harness stays out of the runtime image.
+RUN --network=none --mount=type=bind,from=kvha-builder,source=/out,target=/verify,ro \
+    KV_TEST_SERVER=/usr/local/bin/kv-server KV_TEST_MODULE=/usr/lib/kv/modules/zap.so \
+    KV_TEST_GATEWAY=/verify/hanzo-kv-ha /verify/zap-interop -test.run '^TestNativeZAPModulePurePQmTLS$' -test.v
 
 FROM alpine:${ALPINE_VERSION}
 
