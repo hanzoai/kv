@@ -1,59 +1,35 @@
-# LLM.md — Hanzo KV, Go client
+# LLM.md — Hanzo KV Unified SDK (Go · Rust · C/C++)
 
-Module: `github.com/hanzokv/go/v9` · package `kv`
+Canonical repository: `git@git.zt:hanzoai/kv.git` (promoted from `hanzoai/kv-go`; legacy C Valkey server archived at `hanzoai/kv-v1`).
 
-```bash
-go build ./...
-go test ./...      # the integration suites need a live KV on :6379
-```
+## Layout (aligned with `zapdb`)
 
-## The vocabulary is `kv`
+| Path | Language / Artifact | Role |
+| :--- | :--- | :--- |
+| `.` (`go.mod`) | Go (`github.com/hanzokv/go/v9`, package `kv`) | Root Go client + native Pure-PQ binary ZAP `302` transport (`zap_transport.go`). **Keep `go.mod` module path intact** for all live Go consumers (`hanzo.ai/kv` vanity alias is separate). |
+| `extra/kv{otel,cmd,prometheus,census}` | Go companion modules | Instrumentation & command extensions with independent module tags. |
+| `rust/` | Rust crate `hanzo-kv` (`Cargo.toml`, `src/{lib.rs,codec.rs,transport.rs}`) | Native Pure-PQ mTLS 1.3 (`MLKEM1024` + `ML-DSA-65/87`, `Resumption::in_memory_sessions(64)`) + `0600` UDS binary ZAP `302` client (`get`, `set`, `set_ex`, `del`, `incr`, `cas_del`, `cas_extend`, `rate_limit`, `publish`, `ping`). |
+| `cpp/` | C99 / C++23 (`include/hanzo_kv.h`, `CMakeLists.txt`) | Header-only C99 FFI declaration + C++ RAII wrapper (`hanzo::kv`) aligned with `zapdb-ffi` (`include/zapdb.h`) and `ZAP_MSG_KV_BIN = 302`. |
 
-We do not use Redis. The client says so end to end:
+## Wire & Security Invariants (NON-NEGOTIABLE)
 
-| | |
-|---|---|
-| package | `kv` — `kv.NewClient`, `kv.Options`, `kv.Nil`, `kv.UniversalClient` |
-| errors | `"kv: …"` |
-| URL scheme | **`kv://`, `kvs://`, `unix://`** — `redis://` does not parse |
-| companions | `extra/kv{otel,cmd,prometheus,census}` |
-| env | `KV_VERSION`, `KV_ENDPOINTS_CONFIG_PATH` |
+- **Protocol:** Binary ZAP v1 `ZAP_MSG_KV_BIN = 302` (`16`-byte header `"ZAP\0"`, `20`-byte root, LE binary argv, binary TLV `0x00..=0x06`) targeting `hanzod :9182` or local `0600` UDS `/run/hanzo/zapdb.sock`.
+- **Transport:** Strict Pure-PQ mTLS 1.3 ONLY (`ML-KEM-1024` + FIPS 204 `ML-DSA-65/87`) or local `0600` UDS. Zero plaintext TCP/HTTP, zero classical curves, zero hybrid `X25519MLKEM768`, zero `skip_verify=true`.
+- **Go vocabulary:** `kv` (`kv.NewClient`, `kv.Options`, `kv.Nil`, `kv.UniversalClient`), URL schemes `zap+pq://`, `zap+purepq://`, `zap://`, `kv://`, `kvs://`, `unix://`.
+- **Rust & C/C++ endpoints:** Strictly `unix://` and `zap+pq://` (`zap+purepq://`, `zap://`); fail-closed on all other schemes.
 
-`ParseURL` accepting only `kv://` fails closed by design. A stale
-`KV_URL=redis://…` stops a service that validates it and silently degrades one
-that does not. No alias, no dual-accept.
+## Ecosystem Map
 
-Two spellings stay, and neither is branding: **`RediSearch`** names a specific
-external module the `FT.*` commands map to, and **`StoreDist`** matches a
-case-insensitive search for "redis" by accident — `sto-reDis-t`.
+| Repo | Role |
+| :--- | :--- |
+| `hanzoai/kv` | This unified Go / Rust / C++ Pure-PQ ZAP `302` SDK |
+| `hanzoai/kv-v1` | Archived legacy C Valkey server fork |
+| `hanzokv/js` | TypeScript client (`@hanzo/kv`) |
+| `hanzokv/mock` | Test mock typed against this Go client |
+| `hanzokv/lock` | Distributed locks adapter |
+| `hanzoai/node` (`hanzod`) | Production KV server (`:9182` ZAP `302` + `/run/hanzo/zapdb.sock` on ZapDB) |
 
-None of this touches the wire. RESP commands are `GET`/`SET`/`HSET`; the word
-never appears in the protocol. The only server-visible spellings were the
-`ParseURL` scheme, which we choose, and the `CLIENT SETINFO` lib-name label,
-which the server merely records.
+## Builds & Versioning
 
-## One of each thing in the org
-
-| repo | is |
-|---|---|
-| `hanzokv/go` | this client |
-| `hanzokv/js` | the TypeScript client — npm **`@hanzo/kv`** |
-| `hanzokv/mock` | the test mock — typed against this client, so it moves in lockstep |
-| `hanzokv/lock` | distributed locks — its adapter is typed against this client too |
-| `hanzoai/kv` | the server fork — Valkey-based, `kv-cli` is the first-party command |
-
-Named for the language or the concern; the org supplies the product noun. A repo
-called `kv-go` under `hanzokv` would say it twice. Same convention as `hanzo-ds`.
-
-## Versioning
-
-Always `x.y.z` → `x.y.z+1`. This module stays **v9** forever — breaking changes
-are minor bumps, so there is no `/v10` import churn.
-
-**v9.21.1 is the floor for the module path** and **v9.22.0 for the package
-rename**. Anything below declares an older path or the old package name, and Go
-rejects a module whose declared path does not match the requested one.
-
-`extra/*` are separate modules with their own tags (`extra/kvotel/v9.22.0`) and
-carry `replace` directives to the parent for local work, so a release is the core
-tag plus four extras.
+- **CI Only:** Run builds and test suites in Factory CI (`hanzo build --cloud` / `hanzo test --cloud`), never on live cluster hosts (`dgx`, `evo`, `van`). Only formatting (`gofmt`, `rustfmt --check`) and `GOTOOLCHAIN=local go mod tidy` run locally.
+- **Versioning:** Always patch-bump (`v9.23.1` -> `v9.23.2`). The Go root stays on `/v9` forever; `v9.21.1` is the floor for `github.com/hanzokv/go/v9` and `v9.22.0` for the `kv` package rename.

@@ -13,3 +13,7 @@ tmp/*
 
 # maintenanceNotifications upgrade documentation (temporary)
 maintenanceNotifications/docs/
+
+# Rust and C/C++ build artifacts
+rust/target/
+cpp/build/

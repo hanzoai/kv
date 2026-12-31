@@ -1,0 +1,20 @@
+[package]
+name = "hanzo-kv"
+version = "9.23.2"
+edition = "2021"
+rust-version = "1.90.0"
+description = "Pure-PQ ML-KEM-1024 + ML-DSA-65/87 binary ZAP 302 client for Hanzo KV (hanzod :9182 and /run/hanzo/zapdb.sock)"
+license = "Apache-2.0"
+repository = "https://git.hanzo.ai/hanzoai/kv"
+homepage = "https://hanzo.ai"
+readme = "../README.md"
+keywords = ["kv", "zap", "post-quantum", "ml-kem", "ml-dsa"]
+categories = ["database", "network-programming", "cryptography"]
+
+[lib]
+name = "hanzo_kv"
+path = "src/lib.rs"
+
+[dependencies]
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["aws-lc-rs"] }
