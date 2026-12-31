@@ -127,6 +127,15 @@ type UniversalOptions struct {
 
 	// MaintNotificationsConfig provides configuration for maintnotifications upgrades.
 	MaintNotificationsConfig *maintnotifications.Config
+
+	// UseZAP enables native fail-closed Pure-PQ mTLS 1.3 binary ZAP KV transport.
+	UseZAP bool
+
+	// ZAPTLSDir overrides the Pure-PQ mTLS credential directory ({ca.crt, tls.crt, tls.key}).
+	ZAPTLSDir string
+
+	// ZAPServerName overrides the expected TLS SNI / peer SAN for Pure-PQ ZAP.
+	ZAPServerName string
 }
 
 // Cluster returns cluster options created from the universal options.
@@ -298,6 +307,10 @@ func (o *UniversalOptions) Simple() *Options {
 		IdentitySuffix:           o.IdentitySuffix,
 		UnstableResp3:            o.UnstableResp3,
 		MaintNotificationsConfig: o.MaintNotificationsConfig,
+
+		UseZAP:        o.UseZAP,
+		ZAPTLSDir:     o.ZAPTLSDir,
+		ZAPServerName: o.ZAPServerName,
 	}
 }
 

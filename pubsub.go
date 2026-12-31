@@ -2,6 +2,7 @@ package kv
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -654,7 +655,7 @@ func newChannel(pubSub *PubSub, opts ...ChannelOption) *channel {
 	for _, opt := range opts {
 		opt(c)
 	}
-	if c.checkInterval > 0 {
+	if c.checkInterval > 0 && (pubSub.opt == nil || !pubSub.opt.UseZAP) {
 		c.initHealthCheck()
 	}
 	return c
@@ -701,7 +702,7 @@ func (c *channel) initMsgChan() {
 		for {
 			msg, err := c.pubSub.Receive(ctx)
 			if err != nil {
-				if err == pool.ErrClosed {
+				if err == pool.ErrClosed || errors.Is(err, ErrZAPPubSubUnsupported) {
 					close(c.msgCh)
 					return
 				}
@@ -757,7 +758,7 @@ func (c *channel) initAllChan() {
 		for {
 			msg, err := c.pubSub.Receive(ctx)
 			if err != nil {
-				if err == pool.ErrClosed {
+				if err == pool.ErrClosed || errors.Is(err, ErrZAPPubSubUnsupported) {
 					close(c.allCh)
 					return
 				}

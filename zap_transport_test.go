@@ -1,0 +1,834 @@
+// Copyright 2026 Hanzo AI, Inc. All rights reserved.
+// Licensed under the Apache License, Version 2.0.
+
+package kv
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math"
+	"math/big"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestParseURLZAPSchemes(t *testing.T) {
+	opt, err := ParseURL("zap+pq://127.0.0.1:9182/2?tls_dir=/etc/hanzo/pq-zap-tls")
+	if err != nil {
+		t.Fatalf("ParseURL zap+pq: %v", err)
+	}
+	if !opt.UseZAP {
+		t.Fatal("expected UseZAP=true")
+	}
+	if opt.Addr != "127.0.0.1:9182" {
+		t.Fatalf("Addr = %q, want 127.0.0.1:9182", opt.Addr)
+	}
+	if opt.DB != 2 {
+		t.Fatalf("DB = %d, want 2", opt.DB)
+	}
+	if opt.ZAPTLSDir != "/etc/hanzo/pq-zap-tls" {
+		t.Fatalf("ZAPTLSDir = %q, want /etc/hanzo/pq-zap-tls", opt.ZAPTLSDir)
+	}
+	if opt.ZAPServerName != DefaultZAPServerName {
+		t.Fatalf("ZAPServerName = %q, want %q", opt.ZAPServerName, DefaultZAPServerName)
+	}
+
+	opt2, err := ParseURL("zap+purepq://admin:s3cret@10.0.0.5/4?server_name=kv.hanzo.internal&read_timeout=5s")
+	if err != nil {
+		t.Fatalf("ParseURL zap+purepq: %v", err)
+	}
+	if !opt2.UseZAP || opt2.Addr != "10.0.0.5:9182" || opt2.Username != "admin" || opt2.Password != "s3cret" || opt2.DB != 4 || opt2.ZAPServerName != "kv.hanzo.internal" || opt2.ReadTimeout != 5*time.Second {
+		t.Fatalf("unexpected zap+purepq options: %+v", opt2)
+	}
+
+	opt3, err := ParseURL("zap://127.0.0.1")
+	if err != nil {
+		t.Fatalf("ParseURL zap: %v", err)
+	}
+	if !opt3.UseZAP || opt3.Addr != "127.0.0.1:9182" || opt3.DB != 0 {
+		t.Fatalf("unexpected zap options: %+v", opt3)
+	}
+
+	if _, err := ParseURL("zap+pq://127.0.0.1:9182?skip_verify=true"); !errors.Is(err, ErrPurePQRequired) {
+		t.Fatalf("expected ErrPurePQRequired for skip_verify=true, got %v", err)
+	}
+
+	// Direct NewClient(&Options{Addr: "zap+pq://..."}) activation.
+	directClient := NewClient(&Options{Addr: "zap+pq://127.0.0.1:9182/3?server_name=direct.internal"})
+	defer directClient.Close()
+	if !directClient.Options().UseZAP || directClient.Options().Addr != "127.0.0.1:9182" || directClient.Options().DB != 3 || directClient.Options().ZAPServerName != "direct.internal" {
+		t.Fatalf("direct NewClient zap+pq init failed: %+v", directClient.Options())
+	}
+
+	// Direct NewUniversalClient(&UniversalOptions{Addrs: []string{"zap+pq://..."}}) activation.
+	uni := NewUniversalClient(&UniversalOptions{Addrs: []string{"zap+pq://127.0.0.1:9182/5"}})
+	defer uni.Close()
+	uniClient, ok := uni.(*Client)
+	if !ok {
+		t.Fatalf("expected *Client from NewUniversalClient, got %T", uni)
+	}
+	if !uniClient.Options().UseZAP || uniClient.Options().Addr != "127.0.0.1:9182" || uniClient.Options().DB != 5 {
+		t.Fatalf("NewUniversalClient zap+pq init failed: %+v", uniClient.Options())
+	}
+}
+
+func TestZapKVBinaryCodecAndTLV(t *testing.T) {
+	req, err := EncodeZapKVRequest(2, "SET", [][]byte{[]byte("hello"), []byte("world"), []byte("EX"), []byte("60")})
+	if err != nil {
+		t.Fatalf("EncodeZapKVRequest: %v", err)
+	}
+	if len(req)%8 != 0 {
+		t.Fatalf("request frame length %d not 8-byte aligned", len(req))
+	}
+	if string(req[0:4]) != "ZAP\x00" {
+		t.Fatalf("magic = %q", req[0:4])
+	}
+	if got := binary.LittleEndian.Uint16(req[4:6]); got != ZAPKVVersion {
+		t.Fatalf("version = %d, want %d", got, ZAPKVVersion)
+	}
+	if got := binary.LittleEndian.Uint16(req[6:8]); got != ZAPMsgKVBin {
+		t.Fatalf("msg_type = %d, want %d", got, ZAPMsgKVBin)
+	}
+	if got := binary.LittleEndian.Uint32(req[8:12]); got != ZAPKVHeaderSize {
+		t.Fatalf("root_offset = %d, want %d", got, ZAPKVHeaderSize)
+	}
+	if got := binary.LittleEndian.Uint32(req[12:16]); int(got) != len(req) {
+		t.Fatalf("total_size = %d, want %d", got, len(req))
+	}
+
+	// Verify ReadZapKVFrame + DecodeZapKVRequest exact round-trip.
+	readBack, err := ReadZapKVFrame(bytes.NewReader(req))
+	if err != nil {
+		t.Fatalf("ReadZapKVFrame: %v", err)
+	}
+	db, op, args, err := DecodeZapKVRequest(readBack)
+	if err != nil {
+		t.Fatalf("DecodeZapKVRequest: %v", err)
+	}
+	if db != 2 || op != "SET" || len(args) != 4 || string(args[0]) != "hello" || string(args[1]) != "world" || string(args[2]) != "EX" || string(args[3]) != "60" {
+		t.Fatalf("decoded request mismatch: db=%d op=%q args=%q", db, op, args)
+	}
+
+	// Verify all 7 ZAP_VAL_* TLV types round-trip cleanly.
+	cases := []struct {
+		name   string
+		status uint32
+		val    ZapKVValue
+	}{
+		{name: "null", status: 200, val: ZapKVValue{Kind: ZAPValNull}},
+		{name: "string", status: 200, val: ZapKVValue{Kind: ZAPValString, Bytes: []byte("binary\x00\xffdata")}},
+		{name: "int64", status: 200, val: ZapKVValue{Kind: ZAPValInt64, Int64: -9876543210}},
+		{name: "error", status: 400, val: ZapKVValue{Kind: ZAPValError, Err: "WRONGTYPE Operation against a key holding the wrong kind of value"}},
+		{name: "bool_true", status: 200, val: ZapKVValue{Kind: ZAPValBool, Bool: true}},
+		{name: "bool_false", status: 200, val: ZapKVValue{Kind: ZAPValBool, Bool: false}},
+		{name: "double", status: 200, val: ZapKVValue{Kind: ZAPValDouble, Double: 3.141592653589793}},
+		{name: "nested_array", status: 200, val: ZapKVValue{
+			Kind: ZAPValArray,
+			Array: []ZapKVValue{
+				{Kind: ZAPValString, Bytes: []byte("0")},
+				{Kind: ZAPValArray, Array: []ZapKVValue{
+					{Kind: ZAPValString, Bytes: []byte("k1")},
+					{Kind: ZAPValNull},
+					{Kind: ZAPValInt64, Int64: 42},
+					{Kind: ZAPValBool, Bool: true},
+					{Kind: ZAPValDouble, Double: -0.25},
+				}},
+			},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			frame, err := EncodeZapKVResponse(tc.status, tc.val)
+			if err != nil {
+				t.Fatalf("EncodeZapKVResponse: %v", err)
+			}
+			gotFrame, err := ReadZapKVFrame(bytes.NewReader(frame))
+			if err != nil {
+				t.Fatalf("ReadZapKVFrame: %v", err)
+			}
+			gotStatus, gotVal, err := DecodeZapKVResponse(gotFrame)
+			if err != nil {
+				t.Fatalf("DecodeZapKVResponse: %v", err)
+			}
+			if gotStatus != tc.status {
+				t.Fatalf("status = %d, want %d", gotStatus, tc.status)
+			}
+			assertZapValueEqual(t, gotVal, tc.val)
+		})
+	}
+}
+
+func assertZapValueEqual(t *testing.T, got, want ZapKVValue) {
+	t.Helper()
+	if got.Kind != want.Kind {
+		t.Fatalf("Kind = 0x%02x, want 0x%02x", got.Kind, want.Kind)
+	}
+	switch want.Kind {
+	case ZAPValNull:
+	case ZAPValString:
+		if !bytes.Equal(got.Bytes, want.Bytes) {
+			t.Fatalf("Bytes = %x, want %x", got.Bytes, want.Bytes)
+		}
+	case ZAPValInt64:
+		if got.Int64 != want.Int64 {
+			t.Fatalf("Int64 = %d, want %d", got.Int64, want.Int64)
+		}
+	case ZAPValError:
+		if got.Err != want.Err {
+			t.Fatalf("Err = %q, want %q", got.Err, want.Err)
+		}
+	case ZAPValBool:
+		if got.Bool != want.Bool {
+			t.Fatalf("Bool = %v, want %v", got.Bool, want.Bool)
+		}
+	case ZAPValDouble:
+		if math.Float64bits(got.Double) != math.Float64bits(want.Double) {
+			t.Fatalf("Double = %v, want %v", got.Double, want.Double)
+		}
+	case ZAPValArray:
+		if len(got.Array) != len(want.Array) {
+			t.Fatalf("Array len = %d, want %d", len(got.Array), len(want.Array))
+		}
+		for i := range want.Array {
+			assertZapValueEqual(t, got.Array[i], want.Array[i])
+		}
+	}
+}
+
+// writePurePQZAPTestPKI generates an ephemeral ML-DSA-65 CA, ML-DSA-65 server
+// cert, and ML-DSA-65 client cert in t.TempDir() ({ca.crt, tls.crt, tls.key}).
+func writePurePQZAPTestPKI(t *testing.T) (tlsDir string, srvTLS *tls.Config) {
+	t.Helper()
+	tlsDir = t.TempDir()
+
+	caKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("generate ML-DSA-65 CA key: %v", err)
+	}
+	now := time.Now().Add(-time.Minute)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "hanzo-pq-zap-test-ca"},
+		NotBefore:             now,
+		NotAfter:              now.Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	if err := os.WriteFile(filepath.Join(tlsDir, "ca.crt"), caPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	makeLeaf := func(cn string, serial int64) (tls.Certificate, []byte, []byte) {
+		k, err := mldsa.GenerateKey(mldsa.MLDSA65())
+		if err != nil {
+			t.Fatalf("generate ML-DSA-65 leaf key: %v", err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			DNSNames:     []string{"localhost", DefaultZAPServerName},
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+			NotBefore:    now,
+			NotAfter:     now.Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, k.Public(), caKey)
+		if err != nil {
+			t.Fatalf("create leaf cert: %v", err)
+		}
+		pkcs8, err := x509.MarshalPKCS8PrivateKey(k)
+		if err != nil {
+			t.Fatalf("marshal leaf key: %v", err)
+		}
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
+		return tls.Certificate{Certificate: [][]byte{der, caDER}, PrivateKey: k}, certPEM, keyPEM
+	}
+
+	srvCert, _, _ := makeLeaf(DefaultZAPServerName, 2)
+	_, cliCertPEM, cliKeyPEM := makeLeaf("hanzokv-go-client", 3)
+	if err := os.WriteFile(filepath.Join(tlsDir, "tls.crt"), cliCertPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tlsDir, "tls.key"), cliKeyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+	srvTLS = &tls.Config{
+		MinVersion:             tls.VersionTLS13,
+		MaxVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: true,
+		CurvePreferences:       []tls.CurveID{tls.MLKEM1024},
+		Certificates:           []tls.Certificate{srvCert},
+		ClientCAs:              roots,
+		ClientAuth:             tls.RequireAndVerifyClientCert,
+		VerifyConnection:       verifyPurePQConnectionState,
+	}
+	return tlsDir, srvTLS
+}
+
+type mockZapKVServer struct {
+	ln          net.Listener
+	password    string
+	framesSeen  atomic.Int64
+	mu          sync.Mutex
+	strings     map[string]string
+	hashes      map[string]map[string]string
+	lists       map[string][]string
+	sets        map[string]map[string]struct{}
+	lastSeenDB  uint32
+	dropAfterN  atomic.Int64
+	servedTotal atomic.Int64
+}
+
+func startMockPurePQZapKVServer(t *testing.T, srvTLS *tls.Config, password string) *mockZapKVServer {
+	t.Helper()
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", srvTLS)
+	if err != nil {
+		t.Fatalf("tls.Listen Pure-PQ: %v", err)
+	}
+	s := &mockZapKVServer{
+		ln:       ln,
+		password: password,
+		strings:  make(map[string]string),
+		hashes:   make(map[string]map[string]string),
+		lists:    make(map[string][]string),
+		sets:     make(map[string]map[string]struct{}),
+	}
+	go s.acceptLoop()
+	t.Cleanup(func() { _ = ln.Close() })
+	return s
+}
+
+func (s *mockZapKVServer) acceptLoop() {
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			return
+		}
+		go s.serveConn(conn)
+	}
+}
+
+func (s *mockZapKVServer) serveConn(conn net.Conn) {
+	defer conn.Close()
+	if tc, ok := conn.(*tls.Conn); ok {
+		if err := tc.Handshake(); err != nil {
+			return
+		}
+	}
+	authed := s.password == ""
+	for {
+		frame, err := ReadZapKVFrame(conn)
+		if err != nil {
+			return
+		}
+		s.framesSeen.Add(1)
+		db, op, args, err := DecodeZapKVRequest(frame)
+		if err != nil {
+			resp, _ := EncodeZapKVResponse(400, ZapKVValue{Kind: ZAPValError, Err: "ERR " + err.Error()})
+			_ = WriteZapKVFrame(conn, resp)
+			return
+		}
+		status, val := s.exec(db, op, args, &authed)
+		resp, err := EncodeZapKVResponse(status, val)
+		if err != nil {
+			return
+		}
+		if err := WriteZapKVFrame(conn, resp); err != nil {
+			return
+		}
+		if limit := s.dropAfterN.Load(); limit > 0 && s.servedTotal.Add(1) == limit {
+			// Force-close to test stale idle connection reconnect-once.
+			return
+		}
+	}
+}
+
+func (s *mockZapKVServer) exec(db uint32, op string, args [][]byte, authed *bool) (uint32, ZapKVValue) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastSeenDB = db
+
+	up := strings.ToUpper(op)
+	if up == "AUTH" {
+		if s.password == "" || (len(args) == 1 && string(args[0]) == s.password) || (len(args) == 2 && string(args[1]) == s.password) {
+			*authed = true
+			return 200, ZapKVValue{Kind: ZAPValString, Bytes: []byte("OK")}
+		}
+		return 400, ZapKVValue{Kind: ZAPValError, Err: "WRONGPASS invalid password"}
+	}
+	if !*authed {
+		return 400, ZapKVValue{Kind: ZAPValError, Err: "NOAUTH Authentication required."}
+	}
+
+	k := func(raw []byte) string { return fmt.Sprintf("%d:%s", db, string(raw)) }
+
+	switch up {
+	case "PING":
+		if len(args) == 1 {
+			return 200, ZapKVValue{Kind: ZAPValString, Bytes: args[0]}
+		}
+		return 200, ZapKVValue{Kind: ZAPValString, Bytes: []byte("PONG")}
+	case "SET":
+		if len(args) < 2 {
+			return 400, ZapKVValue{Kind: ZAPValError, Err: "ERR wrong number of arguments for 'set' command"}
+		}
+		s.strings[k(args[0])] = string(args[1])
+		return 200, ZapKVValue{Kind: ZAPValString, Bytes: []byte("OK")}
+	case "GET":
+		if len(args) != 1 {
+			return 400, ZapKVValue{Kind: ZAPValError, Err: "ERR wrong number of arguments for 'get' command"}
+		}
+		v, ok := s.strings[k(args[0])]
+		if !ok {
+			return 200, ZapKVValue{Kind: ZAPValNull}
+		}
+		return 200, ZapKVValue{Kind: ZAPValString, Bytes: []byte(v)}
+	case "INCR":
+		if len(args) != 1 {
+			return 400, ZapKVValue{Kind: ZAPValError, Err: "ERR wrong number of arguments"}
+		}
+		key := k(args[0])
+		cur := int64(0)
+		if prev, ok := s.strings[key]; ok {
+			n, err := strconv.ParseInt(prev, 10, 64)
+			if err != nil {
+				return 400, ZapKVValue{Kind: ZAPValError, Err: "ERR value is not an integer or out of range"}
+			}
+			cur = n
+		}
+		cur++
+		s.strings[key] = strconv.FormatInt(cur, 10)
+		return 200, ZapKVValue{Kind: ZAPValInt64, Int64: cur}
+	case "DEL":
+		var deleted int64
+		for _, a := range args {
+			key := k(a)
+			if _, ok := s.strings[key]; ok {
+				delete(s.strings, key)
+				deleted++
+			}
+			if _, ok := s.hashes[key]; ok {
+				delete(s.hashes, key)
+				deleted++
+			}
+			if _, ok := s.lists[key]; ok {
+				delete(s.lists, key)
+				deleted++
+			}
+			if _, ok := s.sets[key]; ok {
+				delete(s.sets, key)
+				deleted++
+			}
+		}
+		return 200, ZapKVValue{Kind: ZAPValInt64, Int64: deleted}
+	case "MGET":
+		out := make([]ZapKVValue, len(args))
+		for i, a := range args {
+			if v, ok := s.strings[k(a)]; ok {
+				out[i] = ZapKVValue{Kind: ZAPValString, Bytes: []byte(v)}
+			} else {
+				out[i] = ZapKVValue{Kind: ZAPValNull}
+			}
+		}
+		return 200, ZapKVValue{Kind: ZAPValArray, Array: out}
+	case "HSET":
+		if len(args) < 3 || (len(args)-1)%2 != 0 {
+			return 400, ZapKVValue{Kind: ZAPValError, Err: "ERR wrong number of arguments for 'hset' command"}
+		}
+		key := k(args[0])
+		h := s.hashes[key]
+		if h == nil {
+			h = make(map[string]string)
+			s.hashes[key] = h
+		}
+		var added int64
+		for i := 1; i < len(args); i += 2 {
+			f, v := string(args[i]), string(args[i+1])
+			if _, exists := h[f]; !exists {
+				added++
+			}
+			h[f] = v
+		}
+		return 200, ZapKVValue{Kind: ZAPValInt64, Int64: added}
+	case "HGETALL":
+		h := s.hashes[k(args[0])]
+		fields := make([]string, 0, len(h))
+		for f := range h {
+			fields = append(fields, f)
+		}
+		sort.Strings(fields)
+		out := make([]ZapKVValue, 0, len(fields)*2)
+		for _, f := range fields {
+			out = append(out,
+				ZapKVValue{Kind: ZAPValString, Bytes: []byte(f)},
+				ZapKVValue{Kind: ZAPValString, Bytes: []byte(h[f])},
+			)
+		}
+		return 200, ZapKVValue{Kind: ZAPValArray, Array: out}
+	case "LPUSH":
+		key := k(args[0])
+		for _, a := range args[1:] {
+			s.lists[key] = append([]string{string(a)}, s.lists[key]...)
+		}
+		return 200, ZapKVValue{Kind: ZAPValInt64, Int64: int64(len(s.lists[key]))}
+	case "LRANGE":
+		list := s.lists[k(args[0])]
+		start, _ := strconv.Atoi(string(args[1]))
+		stop, _ := strconv.Atoi(string(args[2]))
+		if stop < 0 {
+			stop = len(list) + stop
+		}
+		if start < 0 {
+			start = 0
+		}
+		if stop >= len(list) {
+			stop = len(list) - 1
+		}
+		var out []ZapKVValue
+		for i := start; i <= stop && i < len(list); i++ {
+			out = append(out, ZapKVValue{Kind: ZAPValString, Bytes: []byte(list[i])})
+		}
+		return 200, ZapKVValue{Kind: ZAPValArray, Array: out}
+	case "SADD":
+		key := k(args[0])
+		set := s.sets[key]
+		if set == nil {
+			set = make(map[string]struct{})
+			s.sets[key] = set
+		}
+		var added int64
+		for _, a := range args[1:] {
+			m := string(a)
+			if _, exists := set[m]; !exists {
+				set[m] = struct{}{}
+				added++
+			}
+		}
+		return 200, ZapKVValue{Kind: ZAPValInt64, Int64: added}
+	case "SMEMBERS":
+		set := s.sets[k(args[0])]
+		members := make([]string, 0, len(set))
+		for m := range set {
+			members = append(members, m)
+		}
+		sort.Strings(members)
+		out := make([]ZapKVValue, len(members))
+		for i, m := range members {
+			out[i] = ZapKVValue{Kind: ZAPValString, Bytes: []byte(m)}
+		}
+		return 200, ZapKVValue{Kind: ZAPValArray, Array: out}
+	case "SCAN":
+		prefix := fmt.Sprintf("%d:", db)
+		var keys []string
+		for fullKey := range s.strings {
+			if strings.HasPrefix(fullKey, prefix) {
+				keys = append(keys, strings.TrimPrefix(fullKey, prefix))
+			}
+		}
+		sort.Strings(keys)
+		keyVals := make([]ZapKVValue, len(keys))
+		for i, kvKey := range keys {
+			keyVals[i] = ZapKVValue{Kind: ZAPValString, Bytes: []byte(kvKey)}
+		}
+		return 200, ZapKVValue{
+			Kind: ZAPValArray,
+			Array: []ZapKVValue{
+				{Kind: ZAPValString, Bytes: []byte("0")},
+				{Kind: ZAPValArray, Array: keyVals},
+			},
+		}
+	default:
+		return 400, ZapKVValue{Kind: ZAPValError, Err: fmt.Sprintf("ERR unknown command '%s'", op)}
+	}
+}
+
+func TestZapKVClientPurePQMTLSRoundTrip(t *testing.T) {
+	tlsDir, srvTLS := writePurePQZAPTestPKI(t)
+	srv := startMockPurePQZapKVServer(t, srvTLS, "pq-secret")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Connect via ParseURL("zap+pq://...").
+	u := fmt.Sprintf("zap+pq://:pq-secret@%s/2?tls_dir=%s&server_name=%s", srv.ln.Addr().String(), url.QueryEscape(tlsDir), url.QueryEscape(DefaultZAPServerName))
+	opt, err := ParseURL(u)
+	if err != nil {
+		t.Fatalf("ParseURL: %v", err)
+	}
+	client := NewClient(opt)
+	defer client.Close()
+
+	// Ping
+	if pong, err := client.Ping(ctx).Result(); err != nil || pong != "PONG" {
+		t.Fatalf("Ping = (%q, %v), want (PONG, nil)", pong, err)
+	}
+
+	// Set & Get
+	if err := client.Set(ctx, "k1", "v1", 0).Err(); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if v, err := client.Get(ctx, "k1").Result(); err != nil || v != "v1" {
+		t.Fatalf("Get k1 = (%q, %v)", v, err)
+	}
+
+	// Missing key -> kv.Nil
+	if _, err := client.Get(ctx, "missing").Result(); !errors.Is(err, Nil) {
+		t.Fatalf("Get missing err = %v, want kv.Nil", err)
+	}
+
+	// Incr
+	if n, err := client.Incr(ctx, "counter").Result(); err != nil || n != 1 {
+		t.Fatalf("Incr #1 = (%d, %v)", n, err)
+	}
+	if n, err := client.Incr(ctx, "counter").Result(); err != nil || n != 2 {
+		t.Fatalf("Incr #2 = (%d, %v)", n, err)
+	}
+
+	// MGet (mixed present + nil)
+	mvals, err := client.MGet(ctx, "k1", "missing", "counter").Result()
+	if err != nil {
+		t.Fatalf("MGet: %v", err)
+	}
+	if len(mvals) != 3 || mvals[0] != "v1" || mvals[1] != nil || mvals[2] != "2" {
+		t.Fatalf("MGet = %#v", mvals)
+	}
+
+	// HSet & HGetAll
+	if added, err := client.HSet(ctx, "h1", "f1", "a", "f2", "b").Result(); err != nil || added != 2 {
+		t.Fatalf("HSet = (%d, %v)", added, err)
+	}
+	hmap, err := client.HGetAll(ctx, "h1").Result()
+	if err != nil || len(hmap) != 2 || hmap["f1"] != "a" || hmap["f2"] != "b" {
+		t.Fatalf("HGetAll = (%#v, %v)", hmap, err)
+	}
+
+	// LPush & LRange
+	if l, err := client.LPush(ctx, "list1", "a", "b").Result(); err != nil || l != 2 {
+		t.Fatalf("LPush = (%d, %v)", l, err)
+	}
+	items, err := client.LRange(ctx, "list1", 0, -1).Result()
+	if err != nil || len(items) != 2 || items[0] != "b" || items[1] != "a" {
+		t.Fatalf("LRange = (%#v, %v)", items, err)
+	}
+
+	// SAdd & SMembers
+	if added, err := client.SAdd(ctx, "set1", "x", "y").Result(); err != nil || added != 2 {
+		t.Fatalf("SAdd = (%d, %v)", added, err)
+	}
+	members, err := client.SMembers(ctx, "set1").Result()
+	if err != nil || len(members) != 2 || members[0] != "x" || members[1] != "y" {
+		t.Fatalf("SMembers = (%#v, %v)", members, err)
+	}
+
+	// Scan
+	keys, cursor, err := client.Scan(ctx, 0, "*", 10).Result()
+	if err != nil || cursor != 0 || len(keys) < 2 {
+		t.Fatalf("Scan = (%#v, %d, %v)", keys, cursor, err)
+	}
+
+	// Pipeline
+	pipe := client.Pipeline()
+	pSet := pipe.Set(ctx, "pk", "pv", 0)
+	pGet := pipe.Get(ctx, "pk")
+	pIncr := pipe.Incr(ctx, "counter")
+	if _, err := pipe.Exec(ctx); err != nil {
+		t.Fatalf("Pipeline Exec: %v", err)
+	}
+	if pSet.Val() != "OK" || pGet.Val() != "pv" || pIncr.Val() != 3 {
+		t.Fatalf("Pipeline results mismatch: set=%q get=%q incr=%d", pSet.Val(), pGet.Val(), pIncr.Val())
+	}
+
+	// Del
+	if delN, err := client.Del(ctx, "pk").Result(); err != nil || delN != 1 {
+		t.Fatalf("Del = (%d, %v)", delN, err)
+	}
+
+	// Unsupported EvalSha returns clean server error without panicking.
+	if err := client.EvalSha(ctx, "deadbeef", nil).Err(); err == nil || !strings.Contains(err.Error(), "unknown command") {
+		t.Fatalf("EvalSha err = %v, want unknown command error", err)
+	}
+
+	// Subscribe fails cleanly with ErrZAPPubSubUnsupported and Channel closes cleanly.
+	sub := client.Subscribe(ctx, "events")
+	if _, err := sub.Receive(ctx); !errors.Is(err, ErrZAPPubSubUnsupported) {
+		t.Fatalf("Subscribe.Receive err = %v, want ErrZAPPubSubUnsupported", err)
+	}
+	ch := sub.Channel()
+	select {
+	case _, open := <-ch:
+		if open {
+			t.Fatal("expected unsupported ZAP pubsub channel to close immediately")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for unsupported ZAP pubsub channel to close")
+	}
+	_ = sub.Close()
+
+	// Verify direct NewUniversalClient with zap+pq:// Addr works end-to-end.
+	uni := NewUniversalClient(&UniversalOptions{
+		Addrs: []string{u},
+	})
+	defer uni.Close()
+	if v, err := uni.Get(ctx, "k1").Result(); err != nil || v != "v1" {
+		t.Fatalf("UniversalClient Get k1 = (%q, %v)", v, err)
+	}
+
+	// Verify stale idle connection reconnect-once recovers transparently.
+	srv.dropAfterN.Store(srv.servedTotal.Load() + 1)
+	if _, err := client.Ping(ctx).Result(); err != nil {
+		t.Fatalf("Ping before drop: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if pong, err := client.Ping(ctx).Result(); err != nil || pong != "PONG" {
+		t.Fatalf("Ping after server-side drop (reconnect-once) = (%q, %v)", pong, err)
+	}
+
+	if srv.framesSeen.Load() == 0 {
+		t.Fatal("expected binary ZAP 302 frames on server")
+	}
+}
+
+func TestZapKVFailClosedClassicalTLS(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Missing TLS dir with nil TLSConfig must fail closed.
+	missingClient := NewClient(&Options{
+		Addr:      "127.0.0.1:9182",
+		UseZAP:    true,
+		ZAPTLSDir: filepath.Join(t.TempDir(), "does-not-exist"),
+	})
+	defer missingClient.Close()
+	if err := missingClient.Ping(ctx).Err(); !errors.Is(err, ErrPurePQRequired) {
+		t.Fatalf("missing TLS dir err = %v, want ErrPurePQRequired", err)
+	}
+
+	// 2. Classical TLS 1.2 config must fail closed.
+	tls12Client := NewClient(&Options{
+		Addr:   "127.0.0.1:9182",
+		UseZAP: true,
+		TLSConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		},
+	})
+	defer tls12Client.Close()
+	if err := tls12Client.Ping(ctx).Err(); !errors.Is(err, ErrPurePQRequired) {
+		t.Fatalf("TLS 1.2 err = %v, want ErrPurePQRequired", err)
+	}
+
+	// 3. Classical X25519 curve preference must fail closed.
+	x25519Client := NewClient(&Options{
+		Addr:   "127.0.0.1:9182",
+		UseZAP: true,
+		TLSConfig: &tls.Config{
+			MinVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.X25519},
+		},
+	})
+	defer x25519Client.Close()
+	if err := x25519Client.Ping(ctx).Err(); !errors.Is(err, ErrPurePQRequired) {
+		t.Fatalf("X25519 err = %v, want ErrPurePQRequired", err)
+	}
+
+	// 4. Classical ECDSA P-256 server must be rejected fail-closed during handshake.
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(-time.Minute)
+	ecTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: DefaultZAPServerName},
+		DNSNames:              []string{"localhost", DefaultZAPServerName},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:             now,
+		NotAfter:              now.Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	ecDER, err := x509.CreateCertificate(rand.Reader, ecTmpl, ecTmpl, &ecKey.PublicKey, ecKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecCert, err := x509.ParseCertificate(ecDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecSrvTLS := &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{ecDER}, PrivateKey: ecKey}},
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", ecSrvTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = ReadZapKVFrame(conn)
+			}(c)
+		}
+	}()
+
+	// Even with a valid ML-DSA-65 client cert trusting the ECDSA CA, verifyPurePQLeaf rejects the ECDSA server leaf.
+	tlsDir, _ := writePurePQZAPTestPKI(t)
+	cliTLS, err := LoadPurePQZAPTLSConfig(tlsDir, DefaultZAPServerName)
+	if err != nil {
+		t.Fatalf("LoadPurePQZAPTLSConfig: %v", err)
+	}
+	cliTLS.RootCAs.AddCert(ecCert)
+
+	ecClient := NewClient(&Options{
+		Addr:          ln.Addr().String(),
+		UseZAP:        true,
+		TLSConfig:     cliTLS,
+		ZAPServerName: DefaultZAPServerName,
+	})
+	defer ecClient.Close()
+	if err := ecClient.Ping(ctx).Err(); err == nil {
+		t.Fatal("expected fail-closed rejection against classical ECDSA server, got nil")
+	}
+}

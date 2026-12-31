@@ -228,6 +228,10 @@ type baseClient struct {
 
 	// streamingCredentialsManager is used to manage streaming credentials
 	streamingCredentialsManager *streaming.Manager
+
+	// zapPool manages Pure-PQ mTLS 1.3 binary ZAP KV (ZAP_MSG_KV_BIN = 302) connections
+	// when opt.UseZAP is enabled.
+	zapPool *zapConnPool
 }
 
 func (c *baseClient) clone() *baseClient {
@@ -242,6 +246,7 @@ func (c *baseClient) clone() *baseClient {
 		pushProcessor:               c.pushProcessor,
 		maintNotificationsManager:   maintNotificationsManager,
 		streamingCredentialsManager: c.streamingCredentialsManager,
+		zapPool:                     c.zapPool,
 	}
 	return clone
 }
@@ -662,6 +667,10 @@ func (c *baseClient) dial(ctx context.Context, network, addr string) (net.Conn, 
 }
 
 func (c *baseClient) process(ctx context.Context, cmd Cmder) error {
+	if c.opt.UseZAP {
+		return c.zapProcess(ctx, cmd)
+	}
+
 	var lastErr error
 	for attempt := 0; attempt <= c.opt.MaxRetries; attempt++ {
 		attempt := attempt
@@ -840,6 +849,11 @@ func (c *baseClient) Close() error {
 			firstErr = err
 		}
 	}
+	if c.zapPool != nil {
+		if err := c.zapPool.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	return firstErr
 }
 
@@ -848,6 +862,9 @@ func (c *baseClient) getAddr() string {
 }
 
 func (c *baseClient) processPipeline(ctx context.Context, cmds []Cmder) error {
+	if c.opt.UseZAP {
+		return c.zapProcessPipeline(ctx, cmds)
+	}
 	if err := c.generalProcessPipeline(ctx, cmds, c.pipelineProcessCmds); err != nil {
 		return err
 	}
@@ -855,6 +872,9 @@ func (c *baseClient) processPipeline(ctx context.Context, cmds []Cmder) error {
 }
 
 func (c *baseClient) processTxPipeline(ctx context.Context, cmds []Cmder) error {
+	if c.opt.UseZAP {
+		return c.zapProcessTxPipeline(ctx, cmds)
+	}
 	if err := c.generalProcessPipeline(ctx, cmds, c.txPipelineProcessCmds); err != nil {
 		return err
 	}
@@ -1047,6 +1067,9 @@ func NewClient(opt *Options) *Client {
 			opt: opt,
 		},
 	}
+	if opt.UseZAP {
+		c.zapPool = newZapConnPool(opt)
+	}
 	c.init()
 
 	// Initialize push notification processor using shared helper
@@ -1207,6 +1230,9 @@ func (c *Client) pubSub() *PubSub {
 	pubsub := &PubSub{
 		opt: c.opt,
 		newConn: func(ctx context.Context, addr string, channels []string) (*pool.Conn, error) {
+			if c.opt.UseZAP {
+				return nil, ErrZAPPubSubUnsupported
+			}
 			cn, err := c.pubSubPool.NewConn(ctx, c.opt.Network, addr, channels)
 			if err != nil {
 				return nil, err
@@ -1308,6 +1334,9 @@ func newConn(opt *Options, connPool pool.Pooler, parentHooks *hooksMixin) *Conn 
 			opt:      opt,
 			connPool: connPool,
 		},
+	}
+	if opt.UseZAP {
+		c.zapPool = newZapConnPool(opt)
 	}
 
 	if parentHooks != nil {
