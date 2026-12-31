@@ -831,4 +831,35 @@ func TestZapKVFailClosedClassicalTLS(t *testing.T) {
 	if err := ecClient.Ping(ctx).Err(); err == nil {
 		t.Fatal("expected fail-closed rejection against classical ECDSA server, got nil")
 	}
+
+	// 5. Mixed chain (ML-DSA-65 leaf signed by classical ECDSA CA) must be rejected fail-closed.
+	pqLeafKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixedTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(99),
+		Subject:      pkix.Name{CommonName: DefaultZAPServerName},
+		DNSNames:     []string{DefaultZAPServerName},
+		NotBefore:    now,
+		NotAfter:     now.Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	mixedDER, err := x509.CreateCertificate(rand.Reader, mixedTmpl, ecCert, pqLeafKey.Public(), ecKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixedLeaf, err := x509.ParseCertificate(mixedDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = verifyPurePQConnectionState(tls.ConnectionState{
+		Version:          tls.VersionTLS13,
+		CurveID:          tls.MLKEM1024,
+		PeerCertificates: []*x509.Certificate{mixedLeaf},
+		VerifiedChains:   [][]*x509.Certificate{{mixedLeaf, ecCert}},
+	})
+	if !errors.Is(err, ErrPurePQRequired) {
+		t.Fatalf("mixed ML-DSA leaf + ECDSA CA chain err = %v, want ErrPurePQRequired", err)
+	}
 }

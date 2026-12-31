@@ -581,7 +581,27 @@ func verifyPurePQConnectionState(cs tls.ConnectionState) error {
 	if len(cs.PeerCertificates) == 0 {
 		return fmt.Errorf("%w: peer presented no certificates", ErrPurePQRequired)
 	}
-	return verifyPurePQLeaf(cs.PeerCertificates[0])
+	for _, cert := range cs.PeerCertificates {
+		if err := verifyPurePQLeaf(cert); err != nil {
+			return err
+		}
+	}
+	for _, chain := range cs.VerifiedChains {
+		allPQ := len(chain) > 0
+		for _, cert := range chain {
+			if err := verifyPurePQLeaf(cert); err != nil {
+				allPQ = false
+				break
+			}
+		}
+		if allPQ {
+			return nil
+		}
+	}
+	if len(cs.VerifiedChains) > 0 {
+		return fmt.Errorf("%w: no Pure-PQ ML-DSA verified certificate chain", ErrPurePQRequired)
+	}
+	return nil
 }
 
 func verifyPurePQTLSCert(cert tls.Certificate) error {
@@ -651,8 +671,24 @@ func validateAndHardenPurePQTLSConfig(cfg *tls.Config, defaultServerName string)
 	cloned.MinVersion = tls.VersionTLS13
 	cloned.MaxVersion = tls.VersionTLS13
 	cloned.SessionTicketsDisabled = true
+	cloned.NextProtos = nil
 	if cloned.ServerName == "" {
 		cloned.ServerName = resolveZAPServerName(defaultServerName)
+	}
+	if origGetCert := cloned.GetClientCertificate; origGetCert != nil {
+		cloned.GetClientCertificate = func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			cert, err := origGetCert(info)
+			if err != nil {
+				return nil, err
+			}
+			if cert == nil {
+				return nil, fmt.Errorf("%w: nil dynamic client certificate", ErrPurePQRequired)
+			}
+			if err := verifyPurePQTLSCert(*cert); err != nil {
+				return nil, err
+			}
+			return cert, nil
+		}
 	}
 	origVerify := cloned.VerifyConnection
 	cloned.VerifyConnection = func(cs tls.ConnectionState) error {
