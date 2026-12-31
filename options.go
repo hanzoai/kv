@@ -524,8 +524,10 @@ func setupTCPConn(u *url.URL) (*Options, error) {
 
 	if u.Scheme == "kvs" {
 		o.TLSConfig = &tls.Config{
-			ServerName: h,
-			MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
+			ServerName:       h,
+			MinVersion:       tls.VersionTLS13,
+			MaxVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.MLKEM1024},
 		}
 	}
 
@@ -696,6 +698,9 @@ func setupConnParams(u *url.URL, o *Options) (*Options, error) {
 	}
 	if o.TLSConfig != nil && q.has("skip_verify") {
 		o.TLSConfig.InsecureSkipVerify = q.bool("skip_verify")
+		if q.err != nil {
+			return nil, q.err
+		}
 	}
 
 	// any parameters left?

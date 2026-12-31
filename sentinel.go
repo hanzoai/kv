@@ -360,7 +360,7 @@ func setupFailoverConn(u *url.URL) (*FailoverOptions, error) {
 
 	switch u.Scheme {
 	case "kvs":
-		o.TLSConfig = &tls.Config{ServerName: h, MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}}
+		o.TLSConfig = &tls.Config{ServerName: h, MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.MLKEM1024}}
 	case "kv":
 		o.TLSConfig = nil
 	default:
@@ -443,6 +443,9 @@ func setupFailoverConnParams(u *url.URL, o *FailoverOptions) (*FailoverOptions, 
 
 	if o.TLSConfig != nil && q.has("skip_verify") {
 		o.TLSConfig.InsecureSkipVerify = q.bool("skip_verify")
+		if q.err != nil {
+			return nil, q.err
+		}
 	}
 
 	// any parameters left?

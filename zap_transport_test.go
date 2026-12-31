@@ -72,6 +72,32 @@ func TestParseURLZAPSchemes(t *testing.T) {
 	if _, err := ParseURL("zap+pq://127.0.0.1:9182?skip_verify=true"); !errors.Is(err, ErrPurePQRequired) {
 		t.Fatalf("expected ErrPurePQRequired for skip_verify=true, got %v", err)
 	}
+	if _, err := ParseURL("zap+pq://127.0.0.1:9182?skip_verify=true&skip_verify=false"); !errors.Is(err, ErrPurePQRequired) {
+		t.Fatalf("expected ErrPurePQRequired for smuggled skip_verify=true, got %v", err)
+	}
+	if _, err := ParseURL("kv://127.0.0.1:6379?skip_verify=true"); err == nil {
+		t.Fatal("expected plaintext kv:// skip_verify=true to fail")
+	}
+	kvsOpt, err := ParseURL("kvs://localhost:6379")
+	if err != nil {
+		t.Fatalf("ParseURL kvs: %v", err)
+	}
+	if kvsOpt.TLSConfig == nil {
+		t.Fatal("expected non-nil TLSConfig for kvs://")
+	}
+	if len(kvsOpt.TLSConfig.CurvePreferences) != 1 || kvsOpt.TLSConfig.CurvePreferences[0] != tls.MLKEM1024 {
+		t.Fatalf("kvs CurvePreferences = %v, want [MLKEM1024] only", kvsOpt.TLSConfig.CurvePreferences)
+	}
+	sentinelOpt, err := ParseFailoverURL("kvs://localhost:26379?master_name=mymaster")
+	if err != nil {
+		t.Fatalf("ParseFailoverURL kvs: %v", err)
+	}
+	if sentinelOpt.TLSConfig == nil {
+		t.Fatal("expected non-nil TLSConfig for sentinel kvs://")
+	}
+	if len(sentinelOpt.TLSConfig.CurvePreferences) != 1 || sentinelOpt.TLSConfig.CurvePreferences[0] != tls.MLKEM1024 {
+		t.Fatalf("sentinel kvs CurvePreferences = %v, want [MLKEM1024] only", sentinelOpt.TLSConfig.CurvePreferences)
+	}
 
 	// Direct NewClient(&Options{Addr: "zap+pq://..."}) activation.
 	directClient := NewClient(&Options{Addr: "zap+pq://127.0.0.1:9182/3?server_name=direct.internal"})
@@ -290,7 +316,7 @@ func writePurePQZAPTestPKI(t *testing.T) (tlsDir string, srvTLS *tls.Config) {
 	srvTLS = &tls.Config{
 		MinVersion:             tls.VersionTLS13,
 		MaxVersion:             tls.VersionTLS13,
-		SessionTicketsDisabled: true,
+		SessionTicketsDisabled: false,
 		CurvePreferences:       []tls.CurveID{tls.MLKEM1024},
 		Certificates:           []tls.Certificate{srvCert},
 		ClientCAs:              roots,
@@ -589,6 +615,9 @@ func TestZapKVClientPurePQMTLSRoundTrip(t *testing.T) {
 	opt, err := ParseURL(u)
 	if err != nil {
 		t.Fatalf("ParseURL: %v", err)
+	}
+	if opt.TLSConfig == nil || opt.TLSConfig.SessionTicketsDisabled || opt.TLSConfig.ClientSessionCache == nil {
+		t.Fatalf("expected TLS 1.3 session resumption enabled with shared ClientSessionCache on Pure-PQ ZAP TLSConfig")
 	}
 	client := NewClient(opt)
 	defer client.Close()

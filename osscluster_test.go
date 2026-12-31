@@ -2963,7 +2963,7 @@ var _ = Describe("Command Tips tests", func() {
 			}, {
 				test: "ParseKVsURL",
 				url:  "kvs://localhost:123",
-				o:    &kv.ClusterOptions{Addrs: []string{"localhost:123"}, TLSConfig: &tls.Config{ServerName: "localhost"}},
+				o:    &kv.ClusterOptions{Addrs: []string{"localhost:123"}, TLSConfig: &tls.Config{ServerName: "localhost", MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.MLKEM1024}}},
 			}, {
 				test: "MissingKVPort",
 				url:  "kv://localhost",
@@ -2971,7 +2971,7 @@ var _ = Describe("Command Tips tests", func() {
 			}, {
 				test: "MissingKVsPort",
 				url:  "kvs://localhost",
-				o:    &kv.ClusterOptions{Addrs: []string{"localhost:6379"}, TLSConfig: &tls.Config{ServerName: "localhost"}},
+				o:    &kv.ClusterOptions{Addrs: []string{"localhost:6379"}, TLSConfig: &tls.Config{ServerName: "localhost", MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.MLKEM1024}}},
 			}, {
 				test: "MultipleKVURLs",
 				url:  "kv://localhost:123?addr=localhost:1234&addr=localhost:12345",
@@ -2979,7 +2979,7 @@ var _ = Describe("Command Tips tests", func() {
 			}, {
 				test: "MultipleKVsURLs",
 				url:  "kvs://localhost:123?addr=localhost:1234&addr=localhost:12345",
-				o:    &kv.ClusterOptions{Addrs: []string{"localhost:123", "localhost:1234", "localhost:12345"}, TLSConfig: &tls.Config{ServerName: "localhost"}},
+				o:    &kv.ClusterOptions{Addrs: []string{"localhost:123", "localhost:1234", "localhost:12345"}, TLSConfig: &tls.Config{ServerName: "localhost", MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.MLKEM1024}}},
 			}, {
 				test: "OnlyPassword",
 				url:  "kv://:bar@localhost:123",

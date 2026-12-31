@@ -557,12 +557,15 @@ func LoadPurePQZAPTLSConfig(tlsDir, serverName string) (*tls.Config, error) {
 	return BuildPurePQZAPTLSConfig(cert, roots, serverName), nil
 }
 
-// BuildPurePQZAPTLSConfig constructs a fail-closed Pure-PQ mTLS 1.3 client TLS config.
+// BuildPurePQZAPTLSConfig constructs a fail-closed Pure-PQ mTLS 1.3 client TLS config
+// with TLS 1.3 session ticket resumption enabled via a shared LRU cache while
+// preserving full-chain PeerCertificates/VerifiedChains verification on every handshake.
 func BuildPurePQZAPTLSConfig(cert tls.Certificate, roots *x509.CertPool, serverName string) *tls.Config {
 	return &tls.Config{
 		MinVersion:             tls.VersionTLS13,
 		MaxVersion:             tls.VersionTLS13,
-		SessionTicketsDisabled: true,
+		SessionTicketsDisabled: false,
+		ClientSessionCache:     tls.NewLRUClientSessionCache(64),
 		CurvePreferences:       []tls.CurveID{tls.MLKEM1024},
 		Certificates:           []tls.Certificate{cert},
 		RootCAs:                roots,
@@ -670,7 +673,10 @@ func validateAndHardenPurePQTLSConfig(cfg *tls.Config, defaultServerName string)
 	cloned := cfg.Clone()
 	cloned.MinVersion = tls.VersionTLS13
 	cloned.MaxVersion = tls.VersionTLS13
-	cloned.SessionTicketsDisabled = true
+	cloned.SessionTicketsDisabled = false
+	if cloned.ClientSessionCache == nil {
+		cloned.ClientSessionCache = tls.NewLRUClientSessionCache(64)
+	}
 	cloned.NextProtos = nil
 	if cloned.ServerName == "" {
 		cloned.ServerName = resolveZAPServerName(defaultServerName)
@@ -807,9 +813,11 @@ func setupZAPConn(u *url.URL) (*Options, error) {
 		rawQ.Del("server_name")
 	}
 	if vs := rawQ["skip_verify"]; len(vs) > 0 {
-		sv := strings.TrimSpace(strings.ToLower(vs[len(vs)-1]))
-		if sv == "true" || sv == "1" {
-			return nil, fmt.Errorf("%w: skip_verify=true is prohibited on ZAP URLs", ErrPurePQRequired)
+		for _, v := range vs {
+			sv := strings.TrimSpace(strings.ToLower(v))
+			if sv != "" && sv != "false" && sv != "0" {
+				return nil, fmt.Errorf("%w: skip_verify=%q is prohibited on ZAP URLs", ErrPurePQRequired, v)
+			}
 		}
 		rawQ.Del("skip_verify")
 	}

@@ -290,7 +290,7 @@ func ParseClusterURL(kvURL string) (*ClusterOptions, error) {
 func setupClusterConn(u *url.URL, host string, o *ClusterOptions) (*ClusterOptions, error) {
 	switch u.Scheme {
 	case "kvs":
-		o.TLSConfig = &tls.Config{ServerName: host}
+		o.TLSConfig = &tls.Config{ServerName: host, MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.MLKEM1024}}
 		fallthrough
 	case "kv":
 		o.Username, o.Password = getUserPassword(u)
