@@ -284,17 +284,15 @@ type Options struct {
 	MaintNotificationsConfig *maintnotifications.Config
 
 	// UseZAP enables native fail-closed Pure-PQ mTLS 1.3 binary ZAP KV transport
-	// (ZAP_MSG_KV_BIN = 302) directly to hanzod's embedded Quasar ZapDB KV (:9182).
+	// (ZAP_MSG_KV_BIN = 302) directly to the embedded Quasar ZapDB KV (:9999).
 	UseZAP bool
 
 	// ZAPTLSDir is the directory containing Pure-PQ mTLS 1.3 credentials
-	// ({ca.crt, tls.crt, tls.key}). Defaults to HA_QUASAR_TLS_DIR,
-	// HANZO_HA_KV_ZAP_TLS_DIR, HANZO_PQ_TLS_DIR, or /etc/hanzo/pq-zap-tls.
+	// ({ca.crt, tls.crt, tls.key}). Defaults to ZAP_TLS_DIR or /etc/hanzo/pq-zap-tls.
 	ZAPTLSDir string
 
 	// ZAPServerName is the expected TLS SNI / peer SAN for Pure-PQ ZAP.
-	// Defaults to HA_QUASAR_TLS_SERVER_NAME, HANZO_HA_KV_ZAP_SERVER_NAME,
-	// HANZO_ZAP_TLS_SERVER_NAME, or "hanzo-pq-zap.internal".
+	// Defaults to ZAP_TLS_SERVER_NAME or "hanzo-pq-zap.internal".
 	ZAPServerName string
 
 	// zapInitErr holds a deferred fail-closed initialization error if a ZAP URL

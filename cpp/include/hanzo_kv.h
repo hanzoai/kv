@@ -4,7 +4,7 @@
  *
  * Hanzo KV C99 / C++23 FFI — panic-safe C-ABI for binary ZAP 302 (`ZAP_MSG_KV_BIN`)
  * over local 0600 Unix domain sockets (`unix:///run/hanzo/zapdb.sock`) or
- * fail-closed Pure-PQ mTLS 1.3 (`ML-KEM-1024` + `ML-DSA-65/87`, `zap+pq://127.0.0.1:9182`).
+ * fail-closed Pure-PQ mTLS 1.3 (`ML-KEM-1024` + `ML-DSA-65/87`, `zap+pq://kv.zt:9999`).
  *
  * Aligned with `zapdb-ffi` (`include/zapdb.h`). Plaintext TCP/HTTP schemes are
  * rejected fail-closed.
@@ -32,8 +32,8 @@ extern "C" {
 /** Fixed ZAP v1 KV root object size in bytes. */
 #define HANZO_KV_ZAP_ROOT_SIZE 20u
 
-/** Default Pure-PQ ZAP KV port on `hanzod`. */
-#define HANZO_KV_ZAP_DEFAULT_PORT 9182u
+/** Default Pure-PQ ZAP KV port (`<host>.zt:9999`). */
+#define HANZO_KV_ZAP_DEFAULT_PORT 9999u
 
 /** Default local 0600 Unix domain socket path on `hanzod`. */
 #define HANZO_KV_DEFAULT_UDS_PATH "/run/hanzo/zapdb.sock"
@@ -77,7 +77,7 @@ const char *hanzo_kv_last_error(void);
  *
  * Accepted endpoint URIs (fail-closed on all other schemes):
  * - Local 0600 Unix domain socket: `unix:///run/hanzo/zapdb.sock`
- * - Pure-PQ mTLS 1.3 (`ML-KEM-1024` + `ML-DSA-65/87`): `zap+pq://127.0.0.1:9182`
+ * - Pure-PQ mTLS 1.3 (`ML-KEM-1024` + `ML-DSA-65/87`): `zap+pq://kv.zt:9999`
  *
  * Plaintext TCP, HTTP, and classical or hybrid TLS schemes are rejected.
  * Returns NULL on error (inspect `hanzo_kv_last_error()`).

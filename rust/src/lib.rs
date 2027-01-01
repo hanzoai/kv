@@ -3,7 +3,7 @@
 
 //! Hanzo KV Rust client speaking native binary ZAP `302` (`ZAP_MSG_KV_BIN = 302`)
 //! strictly over local `0600` UDS (`/run/hanzo/zapdb.sock`) or fail-closed
-//! Pure-PQ mTLS 1.3 (`ML-KEM-1024` + FIPS 204 `ML-DSA-65/87`) against `hanzod :9182`.
+//! Pure-PQ mTLS 1.3 (`ML-KEM-1024` + FIPS 204 `ML-DSA-65/87`) on `<host>.zt:9999`.
 
 #![deny(clippy::all, clippy::unwrap_used)]
 
@@ -87,7 +87,7 @@ pub struct Client {
 
 impl Client {
     /// Opens a client connected to `uri` (`unix:///run/hanzo/zapdb.sock` or
-    /// `zap+pq://127.0.0.1:9182`). Rejects plaintext schemes fail-closed.
+    /// `zap+pq://kv.zt:9999`). Rejects plaintext schemes fail-closed.
     pub fn open(uri: &str) -> Result<Self, Error> {
         let endpoint = Endpoint::parse(uri)?;
         let transport = Transport::connect(&endpoint, None)?;
@@ -343,11 +343,11 @@ mod tests {
     #[test]
     fn client_open_rejects_plaintext_schemes() {
         assert!(matches!(
-            Client::open("tcp://127.0.0.1:9182"),
+            Client::open("tcp://127.0.0.1:9999"),
             Err(Error::PurePqRequired(_))
         ));
         assert!(matches!(
-            Client::open("http://127.0.0.1:9182"),
+            Client::open("http://127.0.0.1:9999"),
             Err(Error::PurePqRequired(_))
         ));
         assert!(matches!(

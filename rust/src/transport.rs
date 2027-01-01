@@ -78,23 +78,14 @@ pub struct PurePqTlsConfig {
 }
 
 impl PurePqTlsConfig {
-    /// Resolves `{ca.crt, tls.crt, tls.key}` and SNI from standard Hanzo
-    /// environment variables, falling back to [`DEFAULT_ZAP_TLS_DIR`] and
+    /// Resolves `{ca.crt, tls.crt, tls.key}` and SNI from `ZAP_TLS_DIR` and
+    /// `ZAP_TLS_SERVER_NAME`, falling back to [`DEFAULT_ZAP_TLS_DIR`] and
     /// [`DEFAULT_ZAP_SERVER_NAME`].
     pub fn from_env() -> Result<Self, Error> {
-        let dir = env_first(&[
-            "HA_QUASAR_TLS_DIR",
-            "HANZO_HA_KV_ZAP_TLS_DIR",
-            "HANZO_ZAP_TLS_DIR",
-            "HANZO_PQ_TLS_DIR",
-        ])
-        .map_or_else(|| PathBuf::from(DEFAULT_ZAP_TLS_DIR), PathBuf::from);
-        let server_name = env_first(&[
-            "HA_QUASAR_TLS_SERVER_NAME",
-            "HANZO_HA_KV_ZAP_SERVER_NAME",
-            "HANZO_ZAP_TLS_SERVER_NAME",
-        ])
-        .unwrap_or_else(|| DEFAULT_ZAP_SERVER_NAME.to_owned());
+        let dir = env_var("ZAP_TLS_DIR")
+            .map_or_else(|| PathBuf::from(DEFAULT_ZAP_TLS_DIR), PathBuf::from);
+        let server_name =
+            env_var("ZAP_TLS_SERVER_NAME").unwrap_or_else(|| DEFAULT_ZAP_SERVER_NAME.to_owned());
         Self::from_dir(&dir, server_name)
     }
 
@@ -137,7 +128,7 @@ impl PurePqTlsConfig {
 pub enum Endpoint {
     /// Local `0600` Unix domain socket (e.g. `unix:///run/hanzo/zapdb.sock`).
     Unix { path: PathBuf, db: u32 },
-    /// Remote or loopback Pure-PQ mTLS 1.3 ZAP `302` endpoint (e.g. `zap+pq://127.0.0.1:9182`).
+    /// Remote or loopback Pure-PQ mTLS 1.3 ZAP `302` endpoint (e.g. `zap+pq://kv.zt:9999`).
     PurePqZap {
         addr: String,
         db: u32,
@@ -153,7 +144,7 @@ impl Endpoint {
     ///
     /// Accepted schemes:
     /// - `unix:///run/hanzo/zapdb.sock[?db=0]`
-    /// - `zap+pq://[user:pass@]host[:9182][/db][?tls_dir=...&server_name=...]`
+    /// - `zap+pq://[user:pass@]host[:9999][/db][?tls_dir=...&server_name=...]`
     /// - `zap+purepq://...`
     /// - `zap://...` (always enforces Pure-PQ mTLS 1.3; never plaintext)
     ///
@@ -598,39 +589,20 @@ fn resolve_endpoint_tls(
 ) -> Result<PurePqTlsConfig, Error> {
     let dir = tls_dir
         .map(Path::to_path_buf)
-        .or_else(|| {
-            env_first(&[
-                "HA_QUASAR_TLS_DIR",
-                "HANZO_HA_KV_ZAP_TLS_DIR",
-                "HANZO_ZAP_TLS_DIR",
-                "HANZO_PQ_TLS_DIR",
-            ])
-            .map(PathBuf::from)
-        })
+        .or_else(|| env_var("ZAP_TLS_DIR").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(DEFAULT_ZAP_TLS_DIR));
     let sn = server_name
         .map(str::to_owned)
-        .or_else(|| {
-            env_first(&[
-                "HA_QUASAR_TLS_SERVER_NAME",
-                "HANZO_HA_KV_ZAP_SERVER_NAME",
-                "HANZO_ZAP_TLS_SERVER_NAME",
-            ])
-        })
+        .or_else(|| env_var("ZAP_TLS_SERVER_NAME"))
         .unwrap_or_else(|| DEFAULT_ZAP_SERVER_NAME.to_owned());
     PurePqTlsConfig::from_dir(&dir, sn)
 }
 
-fn env_first(keys: &[&str]) -> Option<String> {
-    for k in keys {
-        if let Ok(v) = std::env::var(k) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    None
+fn env_var(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
 }
 
 fn first_existing(dir: &Path, names: &[&str]) -> Option<PathBuf> {
@@ -678,13 +650,13 @@ mod tests {
         );
 
         let ep2 = Endpoint::parse(
-            "zap+pq://admin:secret@127.0.0.1:9182/2?tls_dir=/etc/hanzo/pq-zap-tls&server_name=kv.internal",
+            "zap+pq://admin:secret@kv.zt:9999/2?tls_dir=/etc/hanzo/pq-zap-tls&server_name=kv.internal",
         )
         .expect("parse zap+pq");
         assert_eq!(
             ep2,
             Endpoint::PurePqZap {
-                addr: "127.0.0.1:9182".into(),
+                addr: "kv.zt:9999".into(),
                 db: 2,
                 username: Some("admin".into()),
                 password: Some("secret".into()),
@@ -697,7 +669,7 @@ mod tests {
         assert_eq!(
             ep3,
             Endpoint::PurePqZap {
-                addr: "[::1]:9182".into(),
+                addr: "[::1]:9999".into(),
                 db: 4,
                 username: None,
                 password: None,
@@ -706,24 +678,34 @@ mod tests {
             }
         );
 
-        let ep4 = Endpoint::parse("zap://10.0.0.5").expect("parse zap");
-        assert_eq!(ep4.db(), 0);
+        let ep4 = Endpoint::parse("zap://dgx.zt").expect("parse zap");
+        assert_eq!(
+            ep4,
+            Endpoint::PurePqZap {
+                addr: "dgx.zt:9999".into(),
+                db: 0,
+                username: None,
+                password: None,
+                tls_dir: None,
+                server_name: None,
+            }
+        );
     }
 
     #[test]
     fn rejects_plaintext_and_insecure_urls_fail_closed() {
         for bad in [
-            "tcp://127.0.0.1:9182",
+            "tcp://127.0.0.1:9999",
             "redis://127.0.0.1:6379",
             "rediss://127.0.0.1:6379",
-            "http://127.0.0.1:9182",
-            "https://127.0.0.1:9182",
+            "http://127.0.0.1:9999",
+            "https://127.0.0.1:9999",
             "kv://127.0.0.1:6379",
             "kvs://127.0.0.1:6379",
-            "127.0.0.1:9182",
-            "zap+pq://127.0.0.1:9182?skip_verify=true",
-            "zap+pq://127.0.0.1:9182?skip_verify=1",
-            "zap+pq://127.0.0.1:9182?skip_verify=true&skip_verify=false",
+            "127.0.0.1:9999",
+            "zap+pq://127.0.0.1:9999?skip_verify=true",
+            "zap+pq://127.0.0.1:9999?skip_verify=1",
+            "zap+pq://127.0.0.1:9999?skip_verify=true&skip_verify=false",
             "unix://",
             "",
         ] {

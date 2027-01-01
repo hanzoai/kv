@@ -13,7 +13,7 @@ Canonical repository: `git@git.zt:hanzoai/kv.git` (promoted from `hanzoai/kv-go`
 
 ## Wire & Security Invariants (NON-NEGOTIABLE)
 
-- **Protocol:** Binary ZAP v1 `ZAP_MSG_KV_BIN = 302` (`16`-byte header `"ZAP\0"`, `20`-byte root, LE binary argv, binary TLV `0x00..=0x06`) targeting `hanzod :9182` or local `0600` UDS `/run/hanzo/zapdb.sock`.
+- **Protocol:** Binary ZAP v1 `ZAP_MSG_KV_BIN = 302` (`16`-byte header `"ZAP\0"`, `20`-byte root, LE binary argv, binary TLV `0x00..=0x06`) targeting `<host>.zt:9999` or local `0600` UDS `/run/hanzo/zapdb.sock`.
 - **Transport:** Strict Pure-PQ mTLS 1.3 ONLY (`ML-KEM-1024` + FIPS 204 `ML-DSA-65/87`) or local `0600` UDS. Zero plaintext TCP/HTTP, zero classical curves, zero hybrid `X25519MLKEM768`, zero `skip_verify=true`.
 - **Go vocabulary:** `kv` (`kv.NewClient`, `kv.Options`, `kv.Nil`, `kv.UniversalClient`), URL schemes `zap+pq://`, `zap+purepq://`, `zap://`, `kv://`, `kvs://`, `unix://`.
 - **Rust & C/C++ endpoints:** Strictly `unix://` and `zap+pq://` (`zap+purepq://`, `zap://`); fail-closed on all other schemes.
@@ -27,7 +27,7 @@ Canonical repository: `git@git.zt:hanzoai/kv.git` (promoted from `hanzoai/kv-go`
 | `hanzokv/js` | TypeScript client (`@hanzo/kv`) |
 | `hanzokv/mock` | Test mock typed against this Go client |
 | `hanzokv/lock` | Distributed locks adapter |
-| `hanzoai/node` (`hanzod`) | Production KV server (`:9182` ZAP `302` + `/run/hanzo/zapdb.sock` on ZapDB) |
+| `hanzoai/node` (`hanzod`) | Production KV server (`:9999` ZAP `302` + `/run/hanzo/zapdb.sock` on ZapDB) |
 
 ## Builds & Versioning
 

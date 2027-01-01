@@ -33,15 +33,15 @@ import (
 )
 
 func TestParseURLZAPSchemes(t *testing.T) {
-	opt, err := ParseURL("zap+pq://127.0.0.1:9182/2?tls_dir=/etc/hanzo/pq-zap-tls")
+	opt, err := ParseURL("zap+pq://kv.zt:9999/2?tls_dir=/etc/hanzo/pq-zap-tls")
 	if err != nil {
 		t.Fatalf("ParseURL zap+pq: %v", err)
 	}
 	if !opt.UseZAP {
 		t.Fatal("expected UseZAP=true")
 	}
-	if opt.Addr != "127.0.0.1:9182" {
-		t.Fatalf("Addr = %q, want 127.0.0.1:9182", opt.Addr)
+	if opt.Addr != "kv.zt:9999" {
+		t.Fatalf("Addr = %q, want kv.zt:9999", opt.Addr)
 	}
 	if opt.DB != 2 {
 		t.Fatalf("DB = %d, want 2", opt.DB)
@@ -53,26 +53,26 @@ func TestParseURLZAPSchemes(t *testing.T) {
 		t.Fatalf("ZAPServerName = %q, want %q", opt.ZAPServerName, DefaultZAPServerName)
 	}
 
-	opt2, err := ParseURL("zap+purepq://admin:s3cret@10.0.0.5/4?server_name=kv.hanzo.internal&read_timeout=5s")
+	opt2, err := ParseURL("zap+purepq://admin:s3cret@kv.zt/4?server_name=kv.internal&read_timeout=5s")
 	if err != nil {
 		t.Fatalf("ParseURL zap+purepq: %v", err)
 	}
-	if !opt2.UseZAP || opt2.Addr != "10.0.0.5:9182" || opt2.Username != "admin" || opt2.Password != "s3cret" || opt2.DB != 4 || opt2.ZAPServerName != "kv.hanzo.internal" || opt2.ReadTimeout != 5*time.Second {
+	if !opt2.UseZAP || opt2.Addr != "kv.zt:9999" || opt2.Username != "admin" || opt2.Password != "s3cret" || opt2.DB != 4 || opt2.ZAPServerName != "kv.internal" || opt2.ReadTimeout != 5*time.Second {
 		t.Fatalf("unexpected zap+purepq options: %+v", opt2)
 	}
 
-	opt3, err := ParseURL("zap://127.0.0.1")
+	opt3, err := ParseURL("zap://dgx.zt")
 	if err != nil {
 		t.Fatalf("ParseURL zap: %v", err)
 	}
-	if !opt3.UseZAP || opt3.Addr != "127.0.0.1:9182" || opt3.DB != 0 {
+	if !opt3.UseZAP || opt3.Addr != "dgx.zt:9999" || opt3.DB != 0 {
 		t.Fatalf("unexpected zap options: %+v", opt3)
 	}
 
-	if _, err := ParseURL("zap+pq://127.0.0.1:9182?skip_verify=true"); !errors.Is(err, ErrPurePQRequired) {
+	if _, err := ParseURL("zap+pq://127.0.0.1:9999?skip_verify=true"); !errors.Is(err, ErrPurePQRequired) {
 		t.Fatalf("expected ErrPurePQRequired for skip_verify=true, got %v", err)
 	}
-	if _, err := ParseURL("zap+pq://127.0.0.1:9182?skip_verify=true&skip_verify=false"); !errors.Is(err, ErrPurePQRequired) {
+	if _, err := ParseURL("zap+pq://127.0.0.1:9999?skip_verify=true&skip_verify=false"); !errors.Is(err, ErrPurePQRequired) {
 		t.Fatalf("expected ErrPurePQRequired for smuggled skip_verify=true, got %v", err)
 	}
 	if _, err := ParseURL("kv://127.0.0.1:6379?skip_verify=true"); err == nil {
@@ -100,20 +100,20 @@ func TestParseURLZAPSchemes(t *testing.T) {
 	}
 
 	// Direct NewClient(&Options{Addr: "zap+pq://..."}) activation.
-	directClient := NewClient(&Options{Addr: "zap+pq://127.0.0.1:9182/3?server_name=direct.internal"})
+	directClient := NewClient(&Options{Addr: "zap+pq://127.0.0.1:9999/3?server_name=direct.internal"})
 	defer directClient.Close()
-	if !directClient.Options().UseZAP || directClient.Options().Addr != "127.0.0.1:9182" || directClient.Options().DB != 3 || directClient.Options().ZAPServerName != "direct.internal" {
+	if !directClient.Options().UseZAP || directClient.Options().Addr != "127.0.0.1:9999" || directClient.Options().DB != 3 || directClient.Options().ZAPServerName != "direct.internal" {
 		t.Fatalf("direct NewClient zap+pq init failed: %+v", directClient.Options())
 	}
 
 	// Direct NewUniversalClient(&UniversalOptions{Addrs: []string{"zap+pq://..."}}) activation.
-	uni := NewUniversalClient(&UniversalOptions{Addrs: []string{"zap+pq://127.0.0.1:9182/5"}})
+	uni := NewUniversalClient(&UniversalOptions{Addrs: []string{"zap+pq://127.0.0.1:9999/5"}})
 	defer uni.Close()
 	uniClient, ok := uni.(*Client)
 	if !ok {
 		t.Fatalf("expected *Client from NewUniversalClient, got %T", uni)
 	}
-	if !uniClient.Options().UseZAP || uniClient.Options().Addr != "127.0.0.1:9182" || uniClient.Options().DB != 5 {
+	if !uniClient.Options().UseZAP || uniClient.Options().Addr != "127.0.0.1:9999" || uniClient.Options().DB != 5 {
 		t.Fatalf("NewUniversalClient zap+pq init failed: %+v", uniClient.Options())
 	}
 }
@@ -758,7 +758,7 @@ func TestZapKVFailClosedClassicalTLS(t *testing.T) {
 
 	// 1. Missing TLS dir with nil TLSConfig must fail closed.
 	missingClient := NewClient(&Options{
-		Addr:      "127.0.0.1:9182",
+		Addr:      "127.0.0.1:9999",
 		UseZAP:    true,
 		ZAPTLSDir: filepath.Join(t.TempDir(), "does-not-exist"),
 	})
@@ -769,7 +769,7 @@ func TestZapKVFailClosedClassicalTLS(t *testing.T) {
 
 	// 2. Classical TLS 1.2 config must fail closed.
 	tls12Client := NewClient(&Options{
-		Addr:   "127.0.0.1:9182",
+		Addr:   "127.0.0.1:9999",
 		UseZAP: true,
 		TLSConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
@@ -782,7 +782,7 @@ func TestZapKVFailClosedClassicalTLS(t *testing.T) {
 
 	// 3. Classical X25519 curve preference must fail closed.
 	x25519Client := NewClient(&Options{
-		Addr:   "127.0.0.1:9182",
+		Addr:   "127.0.0.1:9999",
 		UseZAP: true,
 		TLSConfig: &tls.Config{
 			MinVersion:       tls.VersionTLS13,

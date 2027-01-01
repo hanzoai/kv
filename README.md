@@ -1,8 +1,8 @@
 # Hanzo KV — Unified Pure-PQ ZAP `302` SDK (Go · Rust · C/C++)
 
-Unified multi-language client SDK for **Hanzo KV** speaking native binary **ZAP `302`** (`ZAP_MSG_KV_BIN = 302`) over local `0600` Unix domain sockets (`/run/hanzo/zapdb.sock`) or fail-closed **Pure-PQ mTLS 1.3** (`ML-KEM-1024` + FIPS 204 `ML-DSA-65/87`) against `hanzod :9182`.
+Unified multi-language client SDK for **Hanzo KV** speaking native binary **ZAP `302`** (`ZAP_MSG_KV_BIN = 302`) over local `0600` Unix domain sockets (`/run/hanzo/zapdb.sock`) or fail-closed **Pure-PQ mTLS 1.3** (`ML-KEM-1024` + FIPS 204 `ML-DSA-65/87`) on `<host>.zt:9999`.
 
-> **Legacy server archive:** The legacy C Valkey server fork is archived at `hanzoai/kv-v1`. Production KV is served directly by `hanzod` over ZapDB (`:9182` Pure-PQ ZAP `302` and `/run/hanzo/zapdb.sock`).
+> **Legacy server archive:** The legacy C Valkey server fork is archived at `hanzoai/kv-v1`. Production KV is served directly by `hanzod` over ZapDB (`:9999` Pure-PQ ZAP `302` and `/run/hanzo/zapdb.sock`).
 
 ## Repository Layout
 
@@ -36,8 +36,8 @@ hanzoai/kv/
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `HA_QUASAR_TLS_DIR` / `HANZO_HA_KV_ZAP_TLS_DIR` / `HANZO_ZAP_TLS_DIR` / `HANZO_PQ_TLS_DIR` | `/etc/hanzo/pq-zap-tls` | Directory containing `{ca.crt, tls.crt, tls.key}` (`ML-DSA-65/87`) |
-| `HA_QUASAR_TLS_SERVER_NAME` / `HANZO_HA_KV_ZAP_SERVER_NAME` / `HANZO_ZAP_TLS_SERVER_NAME` | `hanzo-pq-zap.internal` | Expected server TLS SNI |
+| `ZAP_TLS_DIR` | `/etc/hanzo/pq-zap-tls` | Directory containing `{ca.crt, tls.crt, tls.key}` (`ML-DSA-65/87`) |
+| `ZAP_TLS_SERVER_NAME` | `hanzo-pq-zap.internal` | Expected server TLS SNI |
 
 ## Go (`github.com/hanzokv/go/v9`)
 
@@ -56,8 +56,8 @@ import (
 func main() {
     ctx := context.Background()
 
-    // Pure-PQ mTLS 1.3 binary ZAP 302 against hanzod :9182
-    opts, err := kv.ParseURL("zap+pq://127.0.0.1:9182/0?tls_dir=/etc/hanzo/pq-zap-tls")
+    // Pure-PQ mTLS 1.3 binary ZAP 302 against <host>.zt:9999
+    opts, err := kv.ParseURL("zap+pq://kv.zt/0?tls_dir=/etc/hanzo/pq-zap-tls")
     if err != nil {
         panic(err)
     }
@@ -83,7 +83,7 @@ Pure-Rust synchronous ZAP `302` client built on `rustls` (`aws_lc_rs::kx_group::
 use hanzo_kv::Client;
 
 fn main() -> Result<(), hanzo_kv::Error> {
-    // Local 0600 UDS or remote Pure-PQ mTLS 1.3 (`zap+pq://127.0.0.1:9182`)
+    // Local 0600 UDS or remote Pure-PQ mTLS 1.3 (`zap+pq://kv.zt`)
     let client = Client::open("unix:///run/hanzo/zapdb.sock")?;
     assert_eq!(client.ping()?, "PONG");
 

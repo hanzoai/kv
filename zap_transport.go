@@ -33,7 +33,7 @@ import (
 
 // Native Pure-PQ mTLS 1.3 binary ZAP KV wire constants.
 // Byte-for-byte compatible with hanzoai/node/daemon/src/ha/{kv_zap.rs,embedded_kv.rs}
-// (ZAP v1 self-framed binary ZAP_MSG_KV_BIN = 302 on :9182).
+// (ZAP v1 self-framed binary ZAP_MSG_KV_BIN = 302 on :9999).
 const (
 	ZAPKVHeaderSize     = 16
 	ZAPKVRootSize       = 20
@@ -42,8 +42,8 @@ const (
 	ZAPKVMaxFrame       = 16 * 1024 * 1024
 	ZAPKVMaxArgs        = 4096
 	ZAPKVMaxCmdLen      = 64
-	ZAPKVDefaultPort    = 9182
-	zapKVDefaultPortStr = "9182"
+	ZAPKVDefaultPort    = 9999
+	zapKVDefaultPortStr = "9999"
 
 	DefaultZAPTLSDir     = "/etc/hanzo/pq-zap-tls"
 	DefaultZAPServerName = "hanzo-pq-zap.internal"
@@ -731,14 +731,8 @@ func resolveZAPTLSDir(explicit string) string {
 	if s := strings.TrimSpace(explicit); s != "" {
 		return s
 	}
-	for _, env := range []string{
-		"HA_QUASAR_TLS_DIR",
-		"HANZO_HA_KV_ZAP_TLS_DIR",
-		"HANZO_PQ_TLS_DIR",
-	} {
-		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
-			return v
-		}
+	if v := strings.TrimSpace(os.Getenv("ZAP_TLS_DIR")); v != "" {
+		return v
 	}
 	return DefaultZAPTLSDir
 }
@@ -747,14 +741,8 @@ func resolveZAPServerName(explicit string) string {
 	if s := strings.TrimSpace(explicit); s != "" {
 		return s
 	}
-	for _, env := range []string{
-		"HA_QUASAR_TLS_SERVER_NAME",
-		"HANZO_HA_KV_ZAP_SERVER_NAME",
-		"HANZO_ZAP_TLS_SERVER_NAME",
-	} {
-		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
-			return v
-		}
+	if v := strings.TrimSpace(os.Getenv("ZAP_TLS_SERVER_NAME")); v != "" {
+		return v
 	}
 	return DefaultZAPServerName
 }

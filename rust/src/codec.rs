@@ -4,7 +4,7 @@
 //! Pure binary ZAP v1 KV wire codec (`ZAP_MSG_KV_BIN = 302`).
 //!
 //! Byte-for-byte compatible with `zap_transport.go` in this repository and
-//! `hanzoai/node/daemon/src/ha/{kv_zap.rs,embedded_kv.rs}` on `hanzod :9182`
+//! `hanzoai/node/daemon/src/ha/{kv_zap.rs,embedded_kv.rs}` on `:9999`
 //! and local `0600` UDS `/run/hanzo/zapdb.sock`.
 
 use crate::Error;
@@ -34,8 +34,8 @@ pub const ZAP_KV_MAX_ARGS: usize = 4096;
 /// Maximum command opcode byte length.
 pub const ZAP_KV_MAX_CMD_LEN: usize = 64;
 
-/// Default Pure-PQ ZAP KV port served by `hanzod`.
-pub const ZAP_KV_DEFAULT_PORT: u16 = 9182;
+/// Default Pure-PQ ZAP KV port (`<host>.zt:9999`).
+pub const ZAP_KV_DEFAULT_PORT: u16 = 9999;
 
 const ZAP_REQ_DB: usize = 0;
 const ZAP_REQ_OP: usize = 4;
