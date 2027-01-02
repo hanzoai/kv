@@ -720,11 +720,20 @@ func isZAPScheme(scheme string) bool {
 	}
 }
 
+func isClusterLocalHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return h == "svc.cluster.local" || strings.HasSuffix(h, ".svc.cluster.local")
+}
+
 func isZAPAddrURL(raw string) bool {
 	s := strings.ToLower(strings.TrimSpace(raw))
-	return strings.HasPrefix(s, "zap+pq://") ||
+	return strings.HasPrefix(s, "zap://") ||
+		strings.HasPrefix(s, "zap+pq://") ||
 		strings.HasPrefix(s, "zap+purepq://") ||
-		strings.HasPrefix(s, "zap://")
+		strings.HasPrefix(s, "zap+plain://") ||
+		strings.HasPrefix(s, "zap+insecure://") ||
+		strings.HasPrefix(s, "zap+tls://") ||
+		strings.HasPrefix(s, "unix://")
 }
 
 func resolveZAPTLSDir(explicit string) string {
@@ -763,6 +772,10 @@ func getZAPHostPortWithDefaults(u *url.URL) (string, string) {
 }
 
 func setupZAPConn(u *url.URL) (*Options, error) {
+	if u.Host == "" && strings.HasPrefix(u.Path, "/") {
+		return setupUnixConn(u)
+	}
+
 	o := &Options{
 		Network: "tcp",
 		UseZAP:  true,
@@ -770,6 +783,9 @@ func setupZAPConn(u *url.URL) (*Options, error) {
 
 	o.Username, o.Password = getUserPassword(u)
 	h, p := getZAPHostPortWithDefaults(u)
+	if isClusterLocalHost(h) {
+		return nil, fmt.Errorf("%w: cluster-local host %q is prohibited (use <host>.zt:9999 or local UDS)", ErrPurePQRequired, h)
+	}
 	o.Addr = net.JoinHostPort(h, p)
 
 	f := strings.FieldsFunc(u.Path, func(r rune) bool {
@@ -849,7 +865,7 @@ func (opt *Options) initZAP() {
 			return
 		}
 		opt.Addr = parsed.Addr
-		opt.Network = "tcp"
+		opt.Network = parsed.Network
 		if opt.Username == "" {
 			opt.Username = parsed.Username
 		}
@@ -889,8 +905,23 @@ func (opt *Options) initZAP() {
 		return
 	}
 
-	opt.ZAPTLSDir = resolveZAPTLSDir(opt.ZAPTLSDir)
-	opt.ZAPServerName = resolveZAPServerName(opt.ZAPServerName)
+	if opt.Network == "unix" || (opt.Network == "" && strings.HasPrefix(opt.Addr, "/")) {
+		opt.Network = "unix"
+	} else {
+		if opt.Addr != "" {
+			host, _, err := net.SplitHostPort(opt.Addr)
+			if err != nil {
+				host = opt.Addr
+			}
+			host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+			if isClusterLocalHost(host) {
+				opt.zapInitErr = fmt.Errorf("%w: cluster-local host %q is prohibited (use <host>.zt:9999 or local UDS)", ErrPurePQRequired, host)
+				return
+			}
+		}
+		opt.ZAPTLSDir = resolveZAPTLSDir(opt.ZAPTLSDir)
+		opt.ZAPServerName = resolveZAPServerName(opt.ZAPServerName)
+	}
 	if opt.MaintNotificationsConfig == nil {
 		opt.MaintNotificationsConfig = &maintnotifications.Config{
 			Mode: maintnotifications.ModeDisabled,
@@ -1053,11 +1084,6 @@ func (p *zapConnPool) credentials(ctx context.Context) (string, string, error) {
 }
 
 func (p *zapConnPool) dial(ctx context.Context) (*zapConn, error) {
-	tlsCfg, err := p.resolveTLSConfig()
-	if err != nil {
-		return nil, err
-	}
-
 	dialTimeout := p.opt.DialTimeout
 	if dialTimeout <= 0 {
 		dialTimeout = 5 * time.Second
@@ -1069,23 +1095,48 @@ func (p *zapConnPool) dial(ctx context.Context) (*zapConn, error) {
 		defer cancel()
 	}
 
-	netDialer := &net.Dialer{
-		Timeout:   dialTimeout,
-		KeepAlive: 5 * time.Minute,
-	}
-	tlsDialer := &tls.Dialer{
-		NetDialer: netDialer,
-		Config:    tlsCfg.Clone(),
-	}
-	conn, err := tlsDialer.DialContext(dialCtx, "tcp", p.opt.Addr)
-	if err != nil {
-		return nil, err
-	}
-	if tlsConn, ok := conn.(*tls.Conn); ok {
-		if err := verifyPurePQConnectionState(tlsConn.ConnectionState()); err != nil {
-			_ = conn.Close()
+	var (
+		conn net.Conn
+		err  error
+	)
+	if p.opt.Network == "unix" {
+		if p.opt.Dialer != nil {
+			conn, err = p.opt.Dialer(dialCtx, "unix", p.opt.Addr)
+		} else {
+			netDialer := &net.Dialer{Timeout: dialTimeout}
+			conn, err = netDialer.DialContext(dialCtx, "unix", p.opt.Addr)
+		}
+		if err != nil {
 			return nil, err
 		}
+	} else {
+		tlsCfg, err := p.resolveTLSConfig()
+		if err != nil {
+			return nil, err
+		}
+		var rawConn net.Conn
+		if p.opt.Dialer != nil {
+			rawConn, err = p.opt.Dialer(dialCtx, "tcp", p.opt.Addr)
+		} else {
+			netDialer := &net.Dialer{
+				Timeout:   dialTimeout,
+				KeepAlive: 5 * time.Minute,
+			}
+			rawConn, err = netDialer.DialContext(dialCtx, "tcp", p.opt.Addr)
+		}
+		if err != nil {
+			return nil, err
+		}
+		tlsConn := tls.Client(rawConn, tlsCfg.Clone())
+		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
+			_ = rawConn.Close()
+			return nil, err
+		}
+		if err := verifyPurePQConnectionState(tlsConn.ConnectionState()); err != nil {
+			_ = tlsConn.Close()
+			return nil, err
+		}
+		conn = tlsConn
 	}
 
 	readBufSz := p.opt.ReadBufferSize

@@ -65,8 +65,74 @@ func TestParseURLZAPSchemes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseURL zap: %v", err)
 	}
-	if !opt3.UseZAP || opt3.Addr != "dgx.zt:9999" || opt3.DB != 0 {
+	if !opt3.UseZAP || opt3.Network != "tcp" || opt3.Addr != "dgx.zt:9999" || opt3.DB != 0 {
 		t.Fatalf("unexpected zap options: %+v", opt3)
+	}
+
+	// Local UDS via zap:///path and unix:///path both enable ZAP 302 without TLS.
+	optUDS1, err := ParseURL("zap:///run/hanzo/zapdb.sock")
+	if err != nil {
+		t.Fatalf("ParseURL zap UDS: %v", err)
+	}
+	if !optUDS1.UseZAP || optUDS1.Network != "unix" || optUDS1.Addr != "/run/hanzo/zapdb.sock" || optUDS1.DB != 0 || optUDS1.TLSConfig != nil {
+		t.Fatalf("unexpected zap UDS options: %+v", optUDS1)
+	}
+	optUDS2, err := ParseURL("zap://:secret@/run/hanzo/zapdb.sock?db=2")
+	if err != nil {
+		t.Fatalf("ParseURL zap UDS with auth/db: %v", err)
+	}
+	if !optUDS2.UseZAP || optUDS2.Network != "unix" || optUDS2.Addr != "/run/hanzo/zapdb.sock" || optUDS2.Password != "secret" || optUDS2.DB != 2 {
+		t.Fatalf("unexpected zap UDS auth/db options: %+v", optUDS2)
+	}
+	optUDS3, err := ParseURL("unix:///run/hanzo/zapdb.sock?db=1")
+	if err != nil {
+		t.Fatalf("ParseURL unix UDS: %v", err)
+	}
+	if !optUDS3.UseZAP || optUDS3.Network != "unix" || optUDS3.Addr != "/run/hanzo/zapdb.sock" || optUDS3.DB != 1 || optUDS3.TLSConfig != nil {
+		t.Fatalf("unexpected unix UDS options: %+v", optUDS3)
+	}
+
+	// Fail-closed rejection of insecure ZAP schemes and cluster-local hosts across ALL schemes.
+	for _, rejected := range []string{
+		"zap+plain://kv.zt:9999",
+		"zap+insecure://kv.zt:9999",
+		"zap+tls://kv.zt:9999",
+		"zap://kv.hanzo.svc.cluster.local:9999",
+		"zap+pq://kv.hanzo.svc.cluster.local/0",
+		"kv://kv.hanzo.svc.cluster.local:6379/0",
+		"kvs://kv.hanzo.svc.cluster.local:6379/0",
+		"kv://KV.HANZO.SVC.CLUSTER.LOCAL.:6379",
+		"zap://svc.cluster.local:9999",
+	} {
+		if _, err := ParseURL(rejected); !errors.Is(err, ErrPurePQRequired) {
+			t.Fatalf("ParseURL(%q) err = %v, want ErrPurePQRequired", rejected, err)
+		}
+	}
+
+	// Reject unsupported/compound schemes.
+	for _, bad := range []string{
+		"zap+zt://kv.zt",
+		"zap+pq+zt://kv.zt",
+		"zap+purepq+zt://kv.zt",
+		"zap+unix:///run/hanzo/zapdb.sock",
+		"redis://127.0.0.1:6379",
+		"http://127.0.0.1:9999",
+	} {
+		if _, err := ParseURL(bad); err == nil {
+			t.Fatalf("ParseURL(%q) succeeded, want error", bad)
+		}
+	}
+
+	// Direct NewClient with rejected URL or cluster-local host fails closed.
+	badPlain := NewClient(&Options{Addr: "zap+plain://kv.zt:9999"})
+	defer badPlain.Close()
+	if err := badPlain.Ping(context.Background()).Err(); !errors.Is(err, ErrPurePQRequired) {
+		t.Fatalf("direct zap+plain err = %v, want ErrPurePQRequired", err)
+	}
+	badCluster := NewClient(&Options{Addr: "kv.hanzo.svc.cluster.local:9999", UseZAP: true})
+	defer badCluster.Close()
+	if err := badCluster.Ping(context.Background()).Err(); !errors.Is(err, ErrPurePQRequired) {
+		t.Fatalf("direct cluster-local err = %v, want ErrPurePQRequired", err)
 	}
 
 	if _, err := ParseURL("zap+pq://127.0.0.1:9999?skip_verify=true"); !errors.Is(err, ErrPurePQRequired) {
@@ -460,6 +526,26 @@ func (s *mockZapKVServer) exec(db uint32, op string, args [][]byte, authed *bool
 		cur++
 		s.strings[key] = strconv.FormatInt(cur, 10)
 		return 200, ZapKVValue{Kind: ZAPValInt64, Int64: cur}
+	case "INCRBY":
+		if len(args) != 2 {
+			return 400, ZapKVValue{Kind: ZAPValError, Err: "ERR wrong number of arguments"}
+		}
+		delta, err := strconv.ParseInt(string(args[1]), 10, 64)
+		if err != nil {
+			return 400, ZapKVValue{Kind: ZAPValError, Err: "ERR value is not an integer or out of range"}
+		}
+		key := k(args[0])
+		cur := int64(0)
+		if prev, ok := s.strings[key]; ok {
+			n, err := strconv.ParseInt(prev, 10, 64)
+			if err != nil {
+				return 400, ZapKVValue{Kind: ZAPValError, Err: "ERR value is not an integer or out of range"}
+			}
+			cur = n
+		}
+		cur += delta
+		s.strings[key] = strconv.FormatInt(cur, 10)
+		return 200, ZapKVValue{Kind: ZAPValInt64, Int64: cur}
 	case "DEL":
 		var deleted int64
 		for _, a := range args {
@@ -511,6 +597,19 @@ func (s *mockZapKVServer) exec(db uint32, op string, args [][]byte, authed *bool
 			h[f] = v
 		}
 		return 200, ZapKVValue{Kind: ZAPValInt64, Int64: added}
+	case "HGET":
+		if len(args) != 2 {
+			return 400, ZapKVValue{Kind: ZAPValError, Err: "ERR wrong number of arguments for 'hget' command"}
+		}
+		h := s.hashes[k(args[0])]
+		if h == nil {
+			return 200, ZapKVValue{Kind: ZAPValNull}
+		}
+		v, ok := h[string(args[1])]
+		if !ok {
+			return 200, ZapKVValue{Kind: ZAPValNull}
+		}
+		return 200, ZapKVValue{Kind: ZAPValString, Bytes: []byte(v)}
 	case "HGETALL":
 		h := s.hashes[k(args[0])]
 		fields := make([]string, 0, len(h))
@@ -890,5 +989,154 @@ func TestZapKVFailClosedClassicalTLS(t *testing.T) {
 	})
 	if !errors.Is(err, ErrPurePQRequired) {
 		t.Fatalf("mixed ML-DSA leaf + ECDSA CA chain err = %v, want ErrPurePQRequired", err)
+	}
+}
+
+func TestZapKVCustomDialerPurePQMTLS(t *testing.T) {
+	tlsDir, srvTLS := writePurePQZAPTestPKI(t)
+	srv := startMockPurePQZapKVServer(t, srvTLS, "zt-secret")
+	srvAddr := srv.ln.Addr().String()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var (
+		dialCount atomic.Int64
+		gotNet    atomic.Value
+		gotAddr   atomic.Value
+	)
+	customDialer := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialCount.Add(1)
+		gotNet.Store(network)
+		gotAddr.Store(addr)
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", srvAddr)
+	}
+
+	// Simulate .zt routing: zap://kv.zt defaults to kv.zt:9999 and routes through Options.Dialer
+	// wrapped in Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65).
+	opt, err := ParseURL(fmt.Sprintf("zap://:zt-secret@kv.zt/3?tls_dir=%s&server_name=%s",
+		url.QueryEscape(tlsDir), url.QueryEscape(DefaultZAPServerName)))
+	if err != nil {
+		t.Fatalf("ParseURL zap://kv.zt: %v", err)
+	}
+	opt.Dialer = customDialer
+
+	client := NewClient(opt)
+	defer client.Close()
+
+	if pong, err := client.Ping(ctx).Result(); err != nil || pong != "PONG" {
+		t.Fatalf("Ping via custom Dialer = (%q, %v), want (PONG, nil)", pong, err)
+	}
+	if dialCount.Load() == 0 {
+		t.Fatal("expected custom Options.Dialer to be invoked")
+	}
+	if gotNet.Load() != "tcp" || gotAddr.Load() != "kv.zt:9999" {
+		t.Fatalf("custom Dialer got (%v, %v), want (tcp, kv.zt:9999)", gotNet.Load(), gotAddr.Load())
+	}
+
+	if err := client.Set(ctx, "zt-key", "zt-val", 0).Err(); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if v, err := client.Get(ctx, "zt-key").Result(); err != nil || v != "zt-val" {
+		t.Fatalf("Get = (%q, %v), want (zt-val, nil)", v, err)
+	}
+	if n, err := client.IncrBy(ctx, "zt-cnt", 5).Result(); err != nil || n != 5 {
+		t.Fatalf("IncrBy = (%d, %v), want (5, nil)", n, err)
+	}
+	if n, err := client.Del(ctx, "zt-key", "zt-cnt").Result(); err != nil || n != 2 {
+		t.Fatalf("Del = (%d, %v), want (2, nil)", n, err)
+	}
+}
+
+func startMockUnixZapKVServer(t *testing.T, sockPath, password string) *mockZapKVServer {
+	t.Helper()
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("net.Listen unix %s: %v", sockPath, err)
+	}
+	s := &mockZapKVServer{
+		ln:       ln,
+		password: password,
+		strings:  make(map[string]string),
+		hashes:   make(map[string]map[string]string),
+		lists:    make(map[string][]string),
+		sets:     make(map[string]map[string]struct{}),
+	}
+	go s.acceptLoop()
+	t.Cleanup(func() { _ = ln.Close() })
+	return s
+}
+
+func TestZapKVUnixSocketRoundTrip(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "zapdb.sock")
+	srv := startMockUnixZapKVServer(t, sockPath, "")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. zap:///path/to/sock (canonical single-scheme UDS).
+	opt1, err := ParseURL("zap://" + sockPath)
+	if err != nil {
+		t.Fatalf("ParseURL zap UDS: %v", err)
+	}
+	c1 := NewClient(opt1)
+	defer c1.Close()
+
+	if pong, err := c1.Ping(ctx).Result(); err != nil || pong != "PONG" {
+		t.Fatalf("zap UDS Ping = (%q, %v)", pong, err)
+	}
+	if err := c1.Set(ctx, "uds-k", "uds-v", 0).Err(); err != nil {
+		t.Fatalf("zap UDS Set: %v", err)
+	}
+	if v, err := c1.Get(ctx, "uds-k").Result(); err != nil || v != "uds-v" {
+		t.Fatalf("zap UDS Get = (%q, %v)", v, err)
+	}
+	if _, err := c1.HSet(ctx, "uds-h", "f", "val").Result(); err != nil {
+		t.Fatalf("zap UDS HSet: %v", err)
+	}
+	if v, err := c1.HGet(ctx, "uds-h", "f").Result(); err != nil || v != "val" {
+		t.Fatalf("zap UDS HGet = (%q, %v)", v, err)
+	}
+
+	// 2. unix:///path/to/sock?db=2 (separate logical DB over ZAP 302 UDS).
+	opt2, err := ParseURL("unix://" + sockPath + "?db=2")
+	if err != nil {
+		t.Fatalf("ParseURL unix UDS: %v", err)
+	}
+	c2 := NewClient(opt2)
+	defer c2.Close()
+
+	if _, err := c2.Get(ctx, "uds-k").Result(); !errors.Is(err, Nil) {
+		t.Fatalf("unix UDS db=2 Get uds-k err = %v, want kv.Nil", err)
+	}
+	if n, err := c2.IncrBy(ctx, "uds-n", 7).Result(); err != nil || n != 7 {
+		t.Fatalf("unix UDS db=2 IncrBy = (%d, %v), want (7, nil)", n, err)
+	}
+
+	// 3. Direct Options{Addr: sockPath, UseZAP: true} + custom Dialer on UDS.
+	var udsDials atomic.Int64
+	c3 := NewClient(&Options{
+		Addr:   sockPath,
+		UseZAP: true,
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if network != "unix" || addr != sockPath {
+				return nil, fmt.Errorf("unexpected dial (%q, %q)", network, addr)
+			}
+			udsDials.Add(1)
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+	})
+	defer c3.Close()
+
+	if v, err := c3.Get(ctx, "uds-k").Result(); err != nil || v != "uds-v" {
+		t.Fatalf("direct UDS Get = (%q, %v), want (uds-v, nil)", v, err)
+	}
+	if udsDials.Load() == 0 {
+		t.Fatal("expected custom Dialer to be invoked on UDS")
+	}
+	if srv.framesSeen.Load() == 0 {
+		t.Fatal("expected ZAP 302 frames on mock UDS server")
 	}
 }

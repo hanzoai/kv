@@ -329,7 +329,7 @@ func (opt *Options) init() {
 	if opt.DialerRetryTimeout == 0 {
 		opt.DialerRetryTimeout = 100 * time.Millisecond
 	}
-	if opt.Dialer == nil {
+	if opt.Dialer == nil && !opt.UseZAP {
 		opt.Dialer = NewDialer(opt)
 	}
 	if opt.PoolSize == 0 {
@@ -485,6 +485,10 @@ func ParseURL(kvURL string) (*Options, error) {
 		return nil, err
 	}
 
+	if host := u.Hostname(); isClusterLocalHost(host) {
+		return nil, fmt.Errorf("%w: cluster-local host %q is prohibited (use <host>.zt:9999 or local UDS)", ErrPurePQRequired, host)
+	}
+
 	switch strings.ToLower(u.Scheme) {
 	case "kv", "kvs":
 		return setupTCPConn(u)
@@ -492,6 +496,8 @@ func ParseURL(kvURL string) (*Options, error) {
 		return setupUnixConn(u)
 	case "zap", "zap+pq", "zap+purepq":
 		return setupZAPConn(u)
+	case "zap+plain", "zap+insecure", "zap+tls":
+		return nil, fmt.Errorf("%w: insecure ZAP scheme %q is prohibited", ErrPurePQRequired, u.Scheme)
 	default:
 		return nil, fmt.Errorf("kv: invalid URL scheme: %s", u.Scheme)
 	}
@@ -552,6 +558,7 @@ func getHostPortWithDefaults(u *url.URL) (string, string) {
 func setupUnixConn(u *url.URL) (*Options, error) {
 	o := &Options{
 		Network: "unix",
+		UseZAP:  true,
 	}
 
 	if strings.TrimSpace(u.Path) == "" { // path is required with unix connection

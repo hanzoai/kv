@@ -663,6 +663,9 @@ func (c *baseClient) withConn(
 }
 
 func (c *baseClient) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	if c.opt.Dialer == nil {
+		return NewDialer(c.opt)(ctx, network, addr)
+	}
 	return c.opt.Dialer(ctx, network, addr)
 }
 

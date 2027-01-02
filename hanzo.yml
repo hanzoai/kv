@@ -1,0 +1,10 @@
+# Canonical CI config for hanzoai/kv — read by hanzoai/ci build.yml@v2.
+# Go / Rust / C++ SDK library: no images, test gate only.
+
+test:
+  - name: go-zap-test
+    run: |
+      set -euo pipefail
+      export GOWORK=off
+      go vet .
+      go test -p 2 -race -count=1 -run 'TestZap|TestParseURL' .
