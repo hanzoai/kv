@@ -17,3 +17,9 @@ maintenanceNotifications/docs/
 # Rust and C/C++ build artifacts
 rust/target/
 cpp/build/
+
+# Local symlinks to LLM.md
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+QWEN.md
