@@ -297,8 +297,14 @@ pub fn decode_binary_argv(buf: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
     Ok(out)
 }
 
-/// Encodes a pure binary ZAP v1 KV request frame (`ZAP_MSG_KV_BIN = 302`).
-pub fn encode_kv_request(db: u32, op: &str, args: &[&[u8]]) -> Result<Vec<u8>, Error> {
+/// Encodes a pure binary ZAP v1 KV request frame (`ZAP_MSG_KV_BIN = 302`)
+/// directly into `buf` without intermediate argv allocations.
+pub fn encode_kv_request_into(
+    buf: &mut Vec<u8>,
+    db: u32,
+    op: &str,
+    args: &[&[u8]],
+) -> Result<(), Error> {
     let op_bytes = op.as_bytes();
     if op_bytes.is_empty() || op_bytes.len() > ZAP_KV_MAX_CMD_LEN {
         return Err(Error::Protocol(format!(
@@ -315,12 +321,36 @@ pub fn encode_kv_request(db: u32, op: &str, args: &[&[u8]]) -> Result<Vec<u8>, E
         ));
     }
 
-    let args_blob = encode_binary_argv(args)?;
+    let args_blob_len = if args.is_empty() {
+        0usize
+    } else {
+        if args.len() > ZAP_KV_MAX_ARGS {
+            return Err(Error::Protocol(format!(
+                "kv zap: too many args ({} > {ZAP_KV_MAX_ARGS})",
+                args.len()
+            )));
+        }
+        let mut size: usize = 4;
+        for a in args {
+            if a.len() > ZAP_KV_MAX_FRAME {
+                return Err(Error::Protocol("kv zap: arg too large".into()));
+            }
+            size = size
+                .checked_add(4)
+                .and_then(|s| s.checked_add(a.len()))
+                .ok_or_else(|| Error::Protocol("kv zap: args overflow".into()))?;
+            if size > ZAP_KV_MAX_FRAME {
+                return Err(Error::Protocol("kv zap: args exceed max frame size".into()));
+            }
+        }
+        size
+    };
+
     let root_off = ZAP_KV_HEADER_SIZE;
     let op_off = root_off + ZAP_KV_ROOT_SIZE;
     let args_off = op_off + op_bytes.len();
     let raw = args_off
-        .checked_add(args_blob.len())
+        .checked_add(args_blob_len)
         .ok_or_else(|| Error::Protocol("kv zap: frame size overflow".into()))?;
     let total = (raw + 7) & !7;
     if total > ZAP_KV_MAX_FRAME {
@@ -329,7 +359,8 @@ pub fn encode_kv_request(db: u32, op: &str, args: &[&[u8]]) -> Result<Vec<u8>, E
         )));
     }
 
-    let mut buf = vec![0u8; total];
+    buf.clear();
+    buf.resize(total, 0);
     buf[0..4].copy_from_slice(&ZAP_KV_MAGIC);
     buf[4..6].copy_from_slice(&ZAP_KV_VERSION.to_le_bytes());
     buf[6..8].copy_from_slice(&ZAP_MSG_KV_BIN.to_le_bytes());
@@ -345,15 +376,34 @@ pub fn encode_kv_request(db: u32, op: &str, args: &[&[u8]]) -> Result<Vec<u8>, E
     buf[op_pos + 4..op_pos + 8].copy_from_slice(&(op_bytes.len() as u32).to_le_bytes());
     buf[op_off..op_off + op_bytes.len()].copy_from_slice(op_bytes);
 
-    if !args_blob.is_empty() {
+    if args_blob_len > 0 {
         let args_pos = root_off + ZAP_REQ_ARGS;
         let args_rel = i32::try_from(args_off - args_pos)
             .map_err(|_| Error::Protocol("kv zap: args offset overflow".into()))?;
         buf[args_pos..args_pos + 4].copy_from_slice(&args_rel.to_le_bytes());
-        buf[args_pos + 4..args_pos + 8].copy_from_slice(&(args_blob.len() as u32).to_le_bytes());
-        buf[args_off..args_off + args_blob.len()].copy_from_slice(&args_blob);
+        buf[args_pos + 4..args_pos + 8].copy_from_slice(&(args_blob_len as u32).to_le_bytes());
+        let argc = u32::try_from(args.len())
+            .map_err(|_| Error::Protocol("kv zap: arg count overflow".into()))?;
+        let mut off = args_off;
+        buf[off..off + 4].copy_from_slice(&argc.to_le_bytes());
+        off += 4;
+        for a in args {
+            let len = u32::try_from(a.len())
+                .map_err(|_| Error::Protocol("kv zap: arg too large".into()))?;
+            buf[off..off + 4].copy_from_slice(&len.to_le_bytes());
+            off += 4;
+            buf[off..off + a.len()].copy_from_slice(a);
+            off += a.len();
+        }
     }
 
+    Ok(())
+}
+
+/// Encodes a pure binary ZAP v1 KV request frame (`ZAP_MSG_KV_BIN = 302`).
+pub fn encode_kv_request(db: u32, op: &str, args: &[&[u8]]) -> Result<Vec<u8>, Error> {
+    let mut buf = Vec::new();
+    encode_kv_request_into(&mut buf, db, op, args)?;
     Ok(buf)
 }
 
@@ -384,22 +434,28 @@ pub fn decode_kv_request(frame: &[u8]) -> Result<(u32, String, Vec<Vec<u8>>), Er
     Ok((db, op, args))
 }
 
-/// Encodes a pure binary ZAP v1 KV response frame (`ZAP_MSG_KV_BIN = 302`).
-pub fn encode_kv_response(status: u32, value: &ZapKvValue) -> Result<Vec<u8>, Error> {
-    let body = value.encode_tlv()?;
+/// Encodes a pure binary ZAP v1 KV response frame (`ZAP_MSG_KV_BIN = 302`)
+/// directly into `buf` without an intermediate TLV buffer allocation.
+pub fn encode_kv_response_into(
+    buf: &mut Vec<u8>,
+    status: u32,
+    value: &ZapKvValue,
+) -> Result<(), Error> {
     let root_off = ZAP_KV_HEADER_SIZE;
-    let raw = root_off
-        .checked_add(ZAP_KV_ROOT_SIZE)
-        .and_then(|s| s.checked_add(body.len()))
-        .ok_or_else(|| Error::Protocol("kv zap: response frame overflow".into()))?;
-    let total = (raw + 7) & !7;
+    let body_off = root_off + ZAP_KV_ROOT_SIZE;
+
+    buf.clear();
+    buf.resize(body_off, 0);
+    value.append_tlv(buf, 0)?;
+    let body_len = buf.len() - body_off;
+    let total = (buf.len() + 7) & !7;
     if total > ZAP_KV_MAX_FRAME {
         return Err(Error::Protocol(format!(
             "kv zap: response frame too large ({total} > {ZAP_KV_MAX_FRAME})"
         )));
     }
+    buf.resize(total, 0);
 
-    let mut buf = vec![0u8; total];
     buf[0..4].copy_from_slice(&ZAP_KV_MAGIC);
     buf[4..6].copy_from_slice(&ZAP_KV_VERSION.to_le_bytes());
     buf[6..8].copy_from_slice(&ZAP_MSG_KV_BIN.to_le_bytes());
@@ -408,14 +464,19 @@ pub fn encode_kv_response(status: u32, value: &ZapKvValue) -> Result<Vec<u8>, Er
 
     buf[root_off + ZAP_RESP_STATUS..root_off + ZAP_RESP_STATUS + 4]
         .copy_from_slice(&status.to_le_bytes());
-    if !body.is_empty() {
+    if body_len > 0 {
         let pos = root_off + ZAP_RESP_BODY;
         let rel = (ZAP_KV_ROOT_SIZE - ZAP_RESP_BODY) as i32;
         buf[pos..pos + 4].copy_from_slice(&rel.to_le_bytes());
-        buf[pos + 4..pos + 8].copy_from_slice(&(body.len() as u32).to_le_bytes());
-        buf[root_off + ZAP_KV_ROOT_SIZE..root_off + ZAP_KV_ROOT_SIZE + body.len()]
-            .copy_from_slice(&body);
+        buf[pos + 4..pos + 8].copy_from_slice(&(body_len as u32).to_le_bytes());
     }
+    Ok(())
+}
+
+/// Encodes a pure binary ZAP v1 KV response frame (`ZAP_MSG_KV_BIN = 302`).
+pub fn encode_kv_response(status: u32, value: &ZapKvValue) -> Result<Vec<u8>, Error> {
+    let mut buf = Vec::new();
+    encode_kv_response_into(&mut buf, status, value)?;
     Ok(buf)
 }
 
@@ -445,8 +506,8 @@ pub fn decode_kv_response(frame: &[u8]) -> Result<(u32, ZapKvValue), Error> {
     Ok((status, value))
 }
 
-/// Reads a single bounded binary ZAP v1 KV frame (`ZAP_MSG_KV_BIN = 302`) from `r`.
-pub fn read_kv_frame<R: Read>(r: &mut R) -> Result<Vec<u8>, Error> {
+/// Reads a single bounded binary ZAP v1 KV frame (`ZAP_MSG_KV_BIN = 302`) into `buf`.
+pub fn read_kv_frame_into<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> Result<(), Error> {
     let mut hdr = [0u8; ZAP_KV_HEADER_SIZE];
     r.read_exact(&mut hdr)?;
     let (msg_type, _, total) = parse_frame_header(&hdr)?;
@@ -455,11 +516,18 @@ pub fn read_kv_frame<R: Read>(r: &mut R) -> Result<Vec<u8>, Error> {
             "kv zap: unsupported msg_type {msg_type} (want {ZAP_MSG_KV_BIN})"
         )));
     }
-    let mut frame = vec![0u8; total];
-    frame[..ZAP_KV_HEADER_SIZE].copy_from_slice(&hdr);
+    buf.resize(total, 0);
+    buf[..ZAP_KV_HEADER_SIZE].copy_from_slice(&hdr);
     if total > ZAP_KV_HEADER_SIZE {
-        r.read_exact(&mut frame[ZAP_KV_HEADER_SIZE..])?;
+        r.read_exact(&mut buf[ZAP_KV_HEADER_SIZE..])?;
     }
+    Ok(())
+}
+
+/// Reads a single bounded binary ZAP v1 KV frame (`ZAP_MSG_KV_BIN = 302`) from `r`.
+pub fn read_kv_frame<R: Read>(r: &mut R) -> Result<Vec<u8>, Error> {
+    let mut frame = Vec::new();
+    read_kv_frame_into(r, &mut frame)?;
     Ok(frame)
 }
 
@@ -666,5 +734,41 @@ mod tests {
         let mut wrong_type = encode_kv_request(0, "PING", &[]).expect("encode ping");
         wrong_type[6..8].copy_from_slice(&304u16.to_le_bytes());
         assert!(decode_kv_request(&wrong_type).is_err());
+    }
+
+    #[test]
+    fn buffer_reuse_into_helpers_preserve_exact_wire_bytes() {
+        let mut req_buf = vec![0xAA; 128];
+        encode_kv_request_into(&mut req_buf, 1, "SET", &[b"k1", b"longer-value-payload"])
+            .expect("encode large into");
+        assert_eq!(
+            req_buf,
+            encode_kv_request(1, "SET", &[b"k1", b"longer-value-payload"]).expect("encode large")
+        );
+        encode_kv_request_into(&mut req_buf, 0, "PING", &[]).expect("encode small into");
+        assert_eq!(
+            req_buf,
+            encode_kv_request(0, "PING", &[]).expect("encode small")
+        );
+
+        let mut resp_buf = vec![0xBB; 128];
+        let v1 = ZapKvValue::String(b"hello-world-payload".to_vec());
+        encode_kv_response_into(&mut resp_buf, 200, &v1).expect("encode resp1 into");
+        assert_eq!(
+            resp_buf,
+            encode_kv_response(200, &v1).expect("encode resp1")
+        );
+
+        let v2 = ZapKvValue::Int64(7);
+        encode_kv_response_into(&mut resp_buf, 200, &v2).expect("encode resp2 into");
+        assert_eq!(
+            resp_buf,
+            encode_kv_response(200, &v2).expect("encode resp2")
+        );
+
+        let mut cursor = Cursor::new(resp_buf.clone());
+        let mut read_buf = vec![0xCC; 256];
+        read_kv_frame_into(&mut cursor, &mut read_buf).expect("read into");
+        assert_eq!(read_buf, resp_buf);
     }
 }

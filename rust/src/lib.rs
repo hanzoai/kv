@@ -12,10 +12,11 @@ pub mod transport;
 
 pub use codec::{
     decode_binary_argv, decode_kv_request, decode_kv_response, encode_binary_argv,
-    encode_kv_request, encode_kv_response, read_kv_frame, write_kv_frame, ZapKvValue,
-    ZAP_KV_DEFAULT_PORT, ZAP_KV_HEADER_SIZE, ZAP_KV_MAGIC, ZAP_KV_MAX_ARGS, ZAP_KV_MAX_CMD_LEN,
-    ZAP_KV_MAX_FRAME, ZAP_KV_ROOT_SIZE, ZAP_KV_VERSION, ZAP_MSG_KV_BIN, ZAP_VAL_ARRAY,
-    ZAP_VAL_BOOL, ZAP_VAL_DOUBLE, ZAP_VAL_ERROR, ZAP_VAL_INT64, ZAP_VAL_NULL, ZAP_VAL_STRING,
+    encode_kv_request, encode_kv_request_into, encode_kv_response, encode_kv_response_into,
+    read_kv_frame, read_kv_frame_into, write_kv_frame, ZapKvValue, ZAP_KV_DEFAULT_PORT,
+    ZAP_KV_HEADER_SIZE, ZAP_KV_MAGIC, ZAP_KV_MAX_ARGS, ZAP_KV_MAX_CMD_LEN, ZAP_KV_MAX_FRAME,
+    ZAP_KV_ROOT_SIZE, ZAP_KV_VERSION, ZAP_MSG_KV_BIN, ZAP_VAL_ARRAY, ZAP_VAL_BOOL, ZAP_VAL_DOUBLE,
+    ZAP_VAL_ERROR, ZAP_VAL_INT64, ZAP_VAL_NULL, ZAP_VAL_STRING,
 };
 pub use transport::{
     build_pure_pq_client_config, pure_pq_zap_crypto_provider, Endpoint, PurePqTlsConfig, Transport,
@@ -121,9 +122,8 @@ impl Client {
 
     /// Executes an arbitrary binary ZAP `302` KV command against `hanzod`.
     pub fn exec(&self, op: &str, args: &[&[u8]]) -> Result<ZapKvValue, Error> {
-        let req = encode_kv_request(self.endpoint.db(), op, args)?;
         let mut guard = self.transport.lock().map_err(|_| Error::Poisoned)?;
-        let (status, val) = guard.round_trip(&req)?;
+        let (status, val) = guard.round_trip_cmd(self.endpoint.db(), op, args)?;
         drop(guard);
 
         if let ZapKvValue::Error(msg) = val {
@@ -170,8 +170,9 @@ impl Client {
 
     /// Sets `key` to `value` with a TTL of `ttl_secs` seconds (`SET key val EX ttl_secs`).
     pub fn set_ex(&self, key: &[u8], value: &[u8], ttl_secs: u64) -> Result<(), Error> {
-        let ttl = ttl_secs.to_string();
-        let _ = self.exec("SET", &[key, value, b"EX".as_slice(), ttl.as_bytes()])?;
+        let mut ttl_buf = [0u8; 24];
+        let ttl = fmt_u64(ttl_secs, &mut ttl_buf);
+        let _ = self.exec("SET", &[key, value, b"EX".as_slice(), ttl])?;
         Ok(())
     }
 
@@ -196,11 +197,9 @@ impl Client {
     /// Atomically extends `key`'s TTL to `ttl_ms` milliseconds only if its
     /// current value equals `expected` (`CASEXTEND`).
     pub fn cas_extend(&self, key: &[u8], expected: &[u8], ttl_ms: i64) -> Result<bool, Error> {
-        let ttl = ttl_ms.to_string();
-        expect_bool_or_int(
-            "CASEXTEND",
-            self.exec("CASEXTEND", &[key, expected, ttl.as_bytes()])?,
-        )
+        let mut ttl_buf = [0u8; 24];
+        let ttl = fmt_i64(ttl_ms, &mut ttl_buf);
+        expect_bool_or_int("CASEXTEND", self.exec("CASEXTEND", &[key, expected, ttl])?)
     }
 
     /// Evaluates the native token-bucket `RATELIMIT` command on `hanzod`.
@@ -215,19 +214,19 @@ impl Client {
         max_delay_us: i64,
     ) -> Result<RateLimitResult, Error> {
         let rate_s = rate_per_us.to_string();
-        let burst_s = burst.to_string();
-        let ttl_s = ttl_secs.to_string();
-        let now_s = now_us.to_string();
-        let delay_s = max_delay_us.to_string();
+        let mut burst_buf = [0u8; 24];
+        let mut ttl_buf = [0u8; 24];
+        let mut now_buf = [0u8; 24];
+        let mut delay_buf = [0u8; 24];
         let val = self.exec(
             "RATELIMIT",
             &[
                 key,
                 rate_s.as_bytes(),
-                burst_s.as_bytes(),
-                ttl_s.as_bytes(),
-                now_s.as_bytes(),
-                delay_s.as_bytes(),
+                fmt_i64(burst, &mut burst_buf),
+                fmt_i64(ttl_secs, &mut ttl_buf),
+                fmt_i64(now_us, &mut now_buf),
+                fmt_i64(max_delay_us, &mut delay_buf),
             ],
         )?;
         parse_ratelimit_reply(val)
@@ -237,6 +236,37 @@ impl Client {
     pub fn publish(&self, channel: &[u8], message: &[u8]) -> Result<i64, Error> {
         expect_i64("PUBLISH", self.exec("PUBLISH", &[channel, message])?)
     }
+}
+
+fn fmt_u64(mut n: u64, buf: &mut [u8; 24]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    &buf[i..]
+}
+
+fn fmt_i64(n: i64, buf: &mut [u8; 24]) -> &[u8] {
+    let mut mag = n.unsigned_abs();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+        if mag == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    &buf[i..]
 }
 
 fn expect_i64(cmd: &str, val: ZapKvValue) -> Result<i64, Error> {
@@ -338,6 +368,17 @@ mod tests {
                 wait_us: 250_000,
             }
         );
+    }
+
+    #[test]
+    fn stack_int_formatters_match_to_string() {
+        let mut buf = [0u8; 24];
+        for n in [0u64, 1, 9, 10, 42, 1_000_000, u64::MAX] {
+            assert_eq!(fmt_u64(n, &mut buf), n.to_string().as_bytes());
+        }
+        for n in [i64::MIN, -1_000_000, -10, -1, 0, 1, 10, 1_000_000, i64::MAX] {
+            assert_eq!(fmt_i64(n, &mut buf), n.to_string().as_bytes());
+        }
     }
 
     #[test]

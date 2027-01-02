@@ -1140,3 +1140,140 @@ func TestZapKVUnixSocketRoundTrip(t *testing.T) {
 		t.Fatal("expected ZAP 302 frames on mock UDS server")
 	}
 }
+
+func TestZapDirectReplyFastPathParityWithRESP(t *testing.T) {
+	ctx := context.Background()
+
+	// Verify appendCmderZapFrame produces byte-identical frames to EncodeZapKVRequest.
+	cmd := NewStatusCmd(ctx, "set", "session:1", []byte("val"), "EX", int64(60))
+	directFrame, err := appendCmderZapFrame(nil, 3, cmd)
+	if err != nil {
+		t.Fatalf("appendCmderZapFrame: %v", err)
+	}
+	wantFrame, err := EncodeZapKVRequest(3, "SET", [][]byte{[]byte("session:1"), []byte("val"), []byte("EX"), []byte("60")})
+	if err != nil {
+		t.Fatalf("EncodeZapKVRequest: %v", err)
+	}
+	if !bytes.Equal(directFrame, wantFrame) {
+		t.Fatalf("appendCmderZapFrame bytes differ from EncodeZapKVRequest:\n got: %x\nwant: %x", directFrame, wantFrame)
+	}
+
+	// Verify direct typed fast-path matches fallback RESP path identically across all hot Cmder types.
+	vals := []struct {
+		name   string
+		status uint32
+		val    ZapKVValue
+	}{
+		{"ok", 200, ZapKVValue{Kind: ZAPValString, Bytes: []byte("OK")}},
+		{"pong", 200, ZapKVValue{Kind: ZAPValString, Bytes: []byte("PONG")}},
+		{"str", 200, ZapKVValue{Kind: ZAPValString, Bytes: []byte("hello\x00world")}},
+		{"num_str", 200, ZapKVValue{Kind: ZAPValString, Bytes: []byte("42")}},
+		{"float_str", 200, ZapKVValue{Kind: ZAPValString, Bytes: []byte("3.5")}},
+		{"null", 200, ZapKVValue{Kind: ZAPValNull}},
+		{"int_one", 200, ZapKVValue{Kind: ZAPValInt64, Int64: 1}},
+		{"int_zero", 200, ZapKVValue{Kind: ZAPValInt64, Int64: 0}},
+		{"int_neg", 200, ZapKVValue{Kind: ZAPValInt64, Int64: -99}},
+		{"bool_t", 200, ZapKVValue{Kind: ZAPValBool, Bool: true}},
+		{"bool_f", 200, ZapKVValue{Kind: ZAPValBool, Bool: false}},
+		{"double", 200, ZapKVValue{Kind: ZAPValDouble, Double: 12.25}},
+		{"err", 400, ZapKVValue{Kind: ZAPValError, Err: "WRONGTYPE Operation against a key holding the wrong kind of value"}},
+		{"status_err", 500, ZapKVValue{Kind: ZAPValString, Bytes: []byte("ERR backend")}},
+	}
+
+	for _, tc := range vals {
+		t.Run("StringCmd_"+tc.name, func(t *testing.T) {
+			a, b := NewStringCmd(ctx, "get", "k"), NewStringCmd(ctx, "get", "k")
+			errA := applyZAPReplyToCmder(a, tc.status, tc.val)
+			errB := applyZAPReplyViaRESP(b, tc.status, tc.val)
+			if (errA == nil) != (errB == nil) || (errA != nil && errA.Error() != errB.Error()) || a.Val() != b.Val() {
+				t.Fatalf("StringCmd mismatch: fast=(%q, %v) resp=(%q, %v)", a.Val(), errA, b.Val(), errB)
+			}
+		})
+		t.Run("StatusCmd_"+tc.name, func(t *testing.T) {
+			a, b := NewStatusCmd(ctx, "ping"), NewStatusCmd(ctx, "ping")
+			errA := applyZAPReplyToCmder(a, tc.status, tc.val)
+			errB := applyZAPReplyViaRESP(b, tc.status, tc.val)
+			if (errA == nil) != (errB == nil) || (errA != nil && errA.Error() != errB.Error()) || a.Val() != b.Val() {
+				t.Fatalf("StatusCmd mismatch: fast=(%q, %v) resp=(%q, %v)", a.Val(), errA, b.Val(), errB)
+			}
+		})
+		t.Run("IntCmd_"+tc.name, func(t *testing.T) {
+			a, b := NewIntCmd(ctx, "incr", "k"), NewIntCmd(ctx, "incr", "k")
+			errA := applyZAPReplyToCmder(a, tc.status, tc.val)
+			errB := applyZAPReplyViaRESP(b, tc.status, tc.val)
+			if (errA == nil) != (errB == nil) || (errA != nil && errA.Error() != errB.Error()) || a.Val() != b.Val() {
+				t.Fatalf("IntCmd mismatch: fast=(%d, %v) resp=(%d, %v)", a.Val(), errA, b.Val(), errB)
+			}
+		})
+		t.Run("BoolCmd_"+tc.name, func(t *testing.T) {
+			a, b := NewBoolCmd(ctx, "setnx", "k", "v"), NewBoolCmd(ctx, "setnx", "k", "v")
+			errA := applyZAPReplyToCmder(a, tc.status, tc.val)
+			errB := applyZAPReplyViaRESP(b, tc.status, tc.val)
+			if (errA == nil) != (errB == nil) || (errA != nil && errA.Error() != errB.Error()) || a.Val() != b.Val() {
+				t.Fatalf("BoolCmd mismatch: fast=(%v, %v) resp=(%v, %v)", a.Val(), errA, b.Val(), errB)
+			}
+		})
+		t.Run("FloatCmd_"+tc.name, func(t *testing.T) {
+			a, b := NewFloatCmd(ctx, "incrbyfloat", "k", "1"), NewFloatCmd(ctx, "incrbyfloat", "k", "1")
+			errA := applyZAPReplyToCmder(a, tc.status, tc.val)
+			errB := applyZAPReplyViaRESP(b, tc.status, tc.val)
+			if (errA == nil) != (errB == nil) || (errA != nil && errA.Error() != errB.Error()) || a.Val() != b.Val() {
+				t.Fatalf("FloatCmd mismatch: fast=(%v, %v) resp=(%v, %v)", a.Val(), errA, b.Val(), errB)
+			}
+		})
+	}
+
+	// Verify array replies for StringSliceCmd and SliceCmd.
+	arrVal := ZapKVValue{
+		Kind: ZAPValArray,
+		Array: []ZapKVValue{
+			{Kind: ZAPValString, Bytes: []byte("a")},
+			{Kind: ZAPValNull},
+			{Kind: ZAPValInt64, Int64: 7},
+		},
+	}
+	ssA, ssB := NewStringSliceCmd(ctx, "lrange", "k", 0, -1), NewStringSliceCmd(ctx, "lrange", "k", 0, -1)
+	if errA, errB := applyZAPReplyToCmder(ssA, 200, arrVal), applyZAPReplyViaRESP(ssB, 200, arrVal); errA != nil || errB != nil || len(ssA.Val()) != len(ssB.Val()) {
+		t.Fatalf("StringSliceCmd mismatch: fast=(%v, %v) resp=(%v, %v)", ssA.Val(), errA, ssB.Val(), errB)
+	}
+	for i := range ssA.Val() {
+		if ssA.Val()[i] != ssB.Val()[i] {
+			t.Fatalf("StringSliceCmd[%d]: fast=%q resp=%q", i, ssA.Val()[i], ssB.Val()[i])
+		}
+	}
+	slA, slB := NewSliceCmd(ctx, "mget", "a", "b", "c"), NewSliceCmd(ctx, "mget", "a", "b", "c")
+	if errA, errB := applyZAPReplyToCmder(slA, 200, arrVal), applyZAPReplyViaRESP(slB, 200, arrVal); errA != nil || errB != nil || len(slA.Val()) != len(slB.Val()) {
+		t.Fatalf("SliceCmd mismatch: fast=(%v, %v) resp=(%v, %v)", slA.Val(), errA, slB.Val(), errB)
+	}
+	for i := range slA.Val() {
+		if slA.Val()[i] != slB.Val()[i] {
+			t.Fatalf("SliceCmd[%d]: fast=%#v resp=%#v", i, slA.Val()[i], slB.Val()[i])
+		}
+	}
+}
+
+func BenchmarkZapKVHotPathEncodeAndApply(b *testing.B) {
+	ctx := context.Background()
+	cmd := NewStringCmd(ctx, "get", "session:hot:key")
+	respFrame, err := EncodeZapKVResponse(200, ZapKVValue{Kind: ZAPValString, Bytes: []byte("OK")})
+	if err != nil {
+		b.Fatal(err)
+	}
+	buf := make([]byte, 0, 256)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		buf, err = appendCmderZapFrame(buf[:0], 0, cmd)
+		if err != nil {
+			b.Fatal(err)
+		}
+		status, val, err := decodeZapKVResponseView(respFrame)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := applyZAPReplyToCmder(cmd, status, val); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

@@ -231,7 +231,7 @@ type baseClient struct {
 
 	// zapPool manages Pure-PQ mTLS 1.3 binary ZAP KV (ZAP_MSG_KV_BIN = 302) connections
 	// when opt.UseZAP is enabled.
-	zapPool *zapConnPool
+	zapPool atomic.Pointer[zapConnPool]
 }
 
 func (c *baseClient) clone() *baseClient {
@@ -246,8 +246,8 @@ func (c *baseClient) clone() *baseClient {
 		pushProcessor:               c.pushProcessor,
 		maintNotificationsManager:   maintNotificationsManager,
 		streamingCredentialsManager: c.streamingCredentialsManager,
-		zapPool:                     c.zapPool,
 	}
+	clone.zapPool.Store(c.zapPool.Load())
 	return clone
 }
 
@@ -852,8 +852,8 @@ func (c *baseClient) Close() error {
 			firstErr = err
 		}
 	}
-	if c.zapPool != nil {
-		if err := c.zapPool.Close(); err != nil && firstErr == nil {
+	if zp := c.zapPool.Load(); zp != nil {
+		if err := zp.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -1071,7 +1071,7 @@ func NewClient(opt *Options) *Client {
 		},
 	}
 	if opt.UseZAP {
-		c.zapPool = newZapConnPool(opt)
+		c.zapPool.Store(newZapConnPool(opt))
 	}
 	c.init()
 
@@ -1339,7 +1339,7 @@ func newConn(opt *Options, connPool pool.Pooler, parentHooks *hooksMixin) *Conn 
 		},
 	}
 	if opt.UseZAP {
-		c.zapPool = newZapConnPool(opt)
+		c.zapPool.Store(newZapConnPool(opt))
 	}
 
 	if parentHooks != nil {

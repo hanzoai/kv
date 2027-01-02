@@ -8,7 +8,7 @@
 //! rejected fail-closed.
 
 use crate::codec::{
-    decode_kv_response, encode_kv_request, read_kv_frame, write_kv_frame, ZapKvValue,
+    decode_kv_response, encode_kv_request_into, read_kv_frame_into, write_kv_frame, ZapKvValue,
     ZAP_KV_DEFAULT_PORT,
 };
 use crate::Error;
@@ -19,7 +19,7 @@ use rustls::{
     ClientConfig, ClientConnection, NamedGroup, ProtocolVersion, RootCertStore, SignatureScheme,
     StreamOwned,
 };
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -450,12 +450,25 @@ impl Write for TransportStream {
     }
 }
 
+const TRANSPORT_MAX_RETAINED_BUF: usize = 64 * 1024;
+const TRANSPORT_SHRINK_TARGET: usize = 16 * 1024;
+
 /// Active binary ZAP `302` connection over local `0600` UDS or Pure-PQ mTLS 1.3.
 pub struct Transport {
-    stream: TransportStream,
+    stream: BufReader<TransportStream>,
+    tx_buf: Vec<u8>,
+    rx_buf: Vec<u8>,
 }
 
 impl Transport {
+    fn from_stream(stream: TransportStream) -> Self {
+        Self {
+            stream: BufReader::with_capacity(16 * 1024, stream),
+            tx_buf: Vec::with_capacity(512),
+            rx_buf: Vec::with_capacity(512),
+        }
+    }
+
     /// Connects to `endpoint`, resolving Pure-PQ TLS credentials from the URL
     /// or environment when targeting `zap+pq://`.
     pub fn connect(
@@ -494,9 +507,7 @@ impl Transport {
         #[cfg(unix)]
         {
             let stream = UnixStream::connect(path)?;
-            Ok(Self {
-                stream: TransportStream::Unix(stream),
-            })
+            Ok(Self::from_stream(TransportStream::Unix(stream)))
         }
         #[cfg(not(unix))]
         {
@@ -553,9 +564,9 @@ impl Transport {
         let _ = tcp.set_read_timeout(None);
         let _ = tcp.set_write_timeout(None);
 
-        Ok(Self {
-            stream: TransportStream::PurePqTls(Box::new(StreamOwned::new(conn, tcp))),
-        })
+        Ok(Self::from_stream(TransportStream::PurePqTls(Box::new(
+            StreamOwned::new(conn, tcp),
+        ))))
     }
 
     fn authenticate(&mut self, username: Option<&str>, password: &str) -> Result<(), Error> {
@@ -564,8 +575,7 @@ impl Transport {
             args.push(u.as_bytes());
         }
         args.push(password.as_bytes());
-        let req = encode_kv_request(0, "AUTH", &args)?;
-        let (status, val) = self.round_trip(&req)?;
+        let (status, val) = self.round_trip_cmd(0, "AUTH", &args)?;
         match val {
             ZapKvValue::Error(msg) => Err(Error::Server(msg)),
             _ if status != 0 && status != 200 => {
@@ -575,11 +585,38 @@ impl Transport {
         }
     }
 
-    /// Sends one ZAP `302` request frame and decodes the paired response frame.
+    /// Encodes and sends one ZAP `302` command reusing internal tx/rx frame buffers.
+    pub fn round_trip_cmd(
+        &mut self,
+        db: u32,
+        op: &str,
+        args: &[&[u8]],
+    ) -> Result<(u32, ZapKvValue), Error> {
+        encode_kv_request_into(&mut self.tx_buf, db, op, args)?;
+        write_kv_frame(self.stream.get_mut(), &self.tx_buf)?;
+        if self.tx_buf.capacity() > TRANSPORT_MAX_RETAINED_BUF {
+            self.tx_buf.clear();
+            self.tx_buf.shrink_to(TRANSPORT_SHRINK_TARGET);
+        }
+        read_kv_frame_into(&mut self.stream, &mut self.rx_buf)?;
+        let decoded = decode_kv_response(&self.rx_buf);
+        if self.rx_buf.capacity() > TRANSPORT_MAX_RETAINED_BUF {
+            self.rx_buf.clear();
+            self.rx_buf.shrink_to(TRANSPORT_SHRINK_TARGET);
+        }
+        decoded
+    }
+
+    /// Sends one pre-encoded ZAP `302` request frame and decodes the paired response frame.
     pub fn round_trip(&mut self, req_frame: &[u8]) -> Result<(u32, ZapKvValue), Error> {
-        write_kv_frame(&mut self.stream, req_frame)?;
-        let resp_frame = read_kv_frame(&mut self.stream)?;
-        decode_kv_response(&resp_frame)
+        write_kv_frame(self.stream.get_mut(), req_frame)?;
+        read_kv_frame_into(&mut self.stream, &mut self.rx_buf)?;
+        let decoded = decode_kv_response(&self.rx_buf);
+        if self.rx_buf.capacity() > TRANSPORT_MAX_RETAINED_BUF {
+            self.rx_buf.clear();
+            self.rx_buf.shrink_to(TRANSPORT_SHRINK_TARGET);
+        }
+        decoded
     }
 }
 

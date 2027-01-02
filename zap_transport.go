@@ -23,11 +23,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"github.com/hanzokv/go/v9/internal/pool"
 	"github.com/hanzokv/go/v9/internal/proto"
+	"github.com/hanzokv/go/v9/internal/util"
 	"github.com/hanzokv/go/v9/maintnotifications"
 )
 
@@ -55,8 +57,50 @@ const (
 	zapRespStatusOffset = 0
 	zapRespBodyOffset   = 4
 
-	zapMaxTLVDepth = 32
+	zapMaxTLVDepth   = 32
+	zapPoolMaxBufCap = 64 * 1024
 )
+
+var (
+	zapZeroHeaderRoot [ZAPKVHeaderSize + ZAPKVRootSize]byte
+	zapZeroPad        [8]byte
+	zapOKBytes        = []byte("OK")
+	zapPONGBytes      = []byte("PONG")
+
+	zapBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 512)
+			return &b
+		},
+	}
+
+	zapRespReaderPool = sync.Pool{
+		New: func() any {
+			r := &zapPooledRespReader{}
+			r.pr = proto.NewReaderSize(&r.br, 256)
+			return r
+		},
+	}
+)
+
+type zapPooledRespReader struct {
+	br bytes.Reader
+	pr *proto.Reader
+}
+
+func getZapBuf() *[]byte {
+	return zapBufPool.Get().(*[]byte)
+}
+
+func putZapBuf(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	if cap(*bp) <= zapPoolMaxBufCap {
+		*bp = (*bp)[:0]
+		zapBufPool.Put(bp)
+	}
+}
 
 // Binary TLV value tags matching ZAP_VAL_* in hanzoai/node/daemon/src/ha/kv_zap.rs.
 const (
@@ -157,10 +201,14 @@ func (v ZapKVValue) appendTLV(out []byte, depth int) ([]byte, error) {
 
 // DecodeZapKVTLV decodes a binary TLV payload emitted by hanzod / zap_module.
 func DecodeZapKVTLV(data []byte) (ZapKVValue, error) {
+	return decodeZapKVTLV(data, true)
+}
+
+func decodeZapKVTLV(data []byte, copyStrings bool) (ZapKVValue, error) {
 	if len(data) == 0 {
 		return ZapKVValue{Kind: ZAPValNull}, nil
 	}
-	val, rest, err := decodeZapKVTLVDepth(data, 0)
+	val, rest, err := decodeZapKVTLVDepth(data, 0, copyStrings)
 	if err != nil {
 		return ZapKVValue{}, err
 	}
@@ -170,7 +218,7 @@ func DecodeZapKVTLV(data []byte) (ZapKVValue, error) {
 	return val, nil
 }
 
-func decodeZapKVTLVDepth(data []byte, depth int) (ZapKVValue, []byte, error) {
+func decodeZapKVTLVDepth(data []byte, depth int, copyStrings bool) (ZapKVValue, []byte, error) {
 	if depth > zapMaxTLVDepth {
 		return ZapKVValue{}, nil, errors.New("kv zap: TLV nesting depth exceeded")
 	}
@@ -195,9 +243,12 @@ func decodeZapKVTLVDepth(data []byte, depth int) (ZapKVValue, []byte, error) {
 		payload := rest[:n]
 		tail := rest[n:]
 		if tag == ZAPValString {
-			cp := make([]byte, n)
-			copy(cp, payload)
-			return ZapKVValue{Kind: ZAPValString, Bytes: cp}, tail, nil
+			if copyStrings {
+				cp := make([]byte, n)
+				copy(cp, payload)
+				return ZapKVValue{Kind: ZAPValString, Bytes: cp}, tail, nil
+			}
+			return ZapKVValue{Kind: ZAPValString, Bytes: payload}, tail, nil
 		}
 		return ZapKVValue{Kind: ZAPValError, Err: string(payload)}, tail, nil
 	case ZAPValInt64:
@@ -230,7 +281,7 @@ func decodeZapKVTLVDepth(data []byte, depth int) (ZapKVValue, []byte, error) {
 		items := make([]ZapKVValue, count)
 		var err error
 		for i := 0; i < count; i++ {
-			items[i], cur, err = decodeZapKVTLVDepth(cur, depth+1)
+			items[i], cur, err = decodeZapKVTLVDepth(cur, depth+1, copyStrings)
 			if err != nil {
 				return ZapKVValue{}, nil, err
 			}
@@ -239,33 +290,6 @@ func decodeZapKVTLVDepth(data []byte, depth int) (ZapKVValue, []byte, error) {
 	default:
 		return ZapKVValue{}, nil, fmt.Errorf("kv zap: unknown TLV tag 0x%02x", tag)
 	}
-}
-
-// encodeZapBinaryArgv encodes binary argv: u32 argc LE + argc * (u32 len LE + raw bytes).
-func encodeZapBinaryArgv(args [][]byte) ([]byte, error) {
-	if len(args) == 0 {
-		return nil, nil
-	}
-	if len(args) > ZAPKVMaxArgs {
-		return nil, fmt.Errorf("kv zap: too many args (%d > %d)", len(args), ZAPKVMaxArgs)
-	}
-	total := 4
-	for _, a := range args {
-		if len(a) > ZAPKVMaxFrame {
-			return nil, errors.New("kv zap: arg too large")
-		}
-		total += 4 + len(a)
-		if total > ZAPKVMaxFrame {
-			return nil, errors.New("kv zap: args exceed max frame size")
-		}
-	}
-	out := make([]byte, 0, total)
-	out = binary.LittleEndian.AppendUint32(out, uint32(len(args)))
-	for _, a := range args {
-		out = binary.LittleEndian.AppendUint32(out, uint32(len(a)))
-		out = append(out, a...)
-	}
-	return out, nil
 }
 
 // decodeZapBinaryArgv decodes binary argv into owned byte slices.
@@ -305,7 +329,8 @@ func decodeZapBinaryArgv(buf []byte) ([][]byte, error) {
 }
 
 // EncodeZapKVRequest encodes a pure binary ZAP v1 KV request frame (ZAP_MSG_KV_BIN = 302)
-// matching encode_kv_request in hanzoai/node/daemon/src/ha/kv_zap.rs byte-for-byte.
+// matching encode_kv_request in hanzoai/node/daemon/src/ha/kv_zap.rs byte-for-byte
+// in a single allocation without an intermediate argv buffer.
 func EncodeZapKVRequest(db uint32, op string, args [][]byte) ([]byte, error) {
 	if len(op) == 0 || len(op) > ZAPKVMaxCmdLen {
 		return nil, fmt.Errorf("kv zap: invalid command opcode length %d", len(op))
@@ -316,14 +341,26 @@ func EncodeZapKVRequest(db uint32, op string, args [][]byte) ([]byte, error) {
 			return nil, errors.New("kv zap: invalid command opcode characters")
 		}
 	}
-	argsBlob, err := encodeZapBinaryArgv(args)
-	if err != nil {
-		return nil, err
+	argsBlobLen := 0
+	if len(args) > 0 {
+		if len(args) > ZAPKVMaxArgs {
+			return nil, fmt.Errorf("kv zap: too many args (%d > %d)", len(args), ZAPKVMaxArgs)
+		}
+		argsBlobLen = 4
+		for _, a := range args {
+			if len(a) > ZAPKVMaxFrame {
+				return nil, errors.New("kv zap: arg too large")
+			}
+			argsBlobLen += 4 + len(a)
+			if argsBlobLen > ZAPKVMaxFrame {
+				return nil, errors.New("kv zap: args exceed max frame size")
+			}
+		}
 	}
 	rootOff := ZAPKVHeaderSize
 	opOff := rootOff + ZAPKVRootSize
 	argsOff := opOff + len(op)
-	raw := argsOff + len(argsBlob)
+	raw := argsOff + argsBlobLen
 	total := (raw + 7) &^ 7
 	if total > ZAPKVMaxFrame {
 		return nil, fmt.Errorf("kv zap: request frame too large (%d > %d)", total, ZAPKVMaxFrame)
@@ -344,12 +381,19 @@ func EncodeZapKVRequest(db uint32, op string, args [][]byte) ([]byte, error) {
 	binary.LittleEndian.PutUint32(buf[opPos+4:opPos+8], uint32(len(op)))
 	copy(buf[opOff:opOff+len(op)], op)
 
-	if len(argsBlob) > 0 {
+	if argsBlobLen > 0 {
 		argsPos := rootOff + zapReqArgsOffset
 		argsRel := int32(argsOff - argsPos)
 		binary.LittleEndian.PutUint32(buf[argsPos:argsPos+4], uint32(argsRel))
-		binary.LittleEndian.PutUint32(buf[argsPos+4:argsPos+8], uint32(len(argsBlob)))
-		copy(buf[argsOff:argsOff+len(argsBlob)], argsBlob)
+		binary.LittleEndian.PutUint32(buf[argsPos+4:argsPos+8], uint32(argsBlobLen))
+		off := argsOff
+		binary.LittleEndian.PutUint32(buf[off:off+4], uint32(len(args)))
+		off += 4
+		for _, a := range args {
+			binary.LittleEndian.PutUint32(buf[off:off+4], uint32(len(a)))
+			off += 4
+			off += copy(buf[off:], a)
+		}
 	}
 
 	return buf, nil
@@ -465,6 +509,14 @@ func EncodeZapKVResponse(status uint32, val ZapKVValue) ([]byte, error) {
 
 // DecodeZapKVResponse decodes a pure binary ZAP v1 KV response frame (ZAP_MSG_KV_BIN = 302).
 func DecodeZapKVResponse(frame []byte) (status uint32, val ZapKVValue, err error) {
+	return decodeZapKVResponse(frame, true)
+}
+
+func decodeZapKVResponseView(frame []byte) (status uint32, val ZapKVValue, err error) {
+	return decodeZapKVResponse(frame, false)
+}
+
+func decodeZapKVResponse(frame []byte, copyStrings bool) (status uint32, val ZapKVValue, err error) {
 	msgType, rootOff, total, err := parseZapKVFrameHeader(frame)
 	if err != nil {
 		return 0, ZapKVValue{}, err
@@ -483,7 +535,7 @@ func DecodeZapKVResponse(frame []byte) (status uint32, val ZapKVValue, err error
 	if !ok {
 		return status, ZapKVValue{Kind: ZAPValNull}, nil
 	}
-	val, err = DecodeZapKVTLV(body)
+	val, err = decodeZapKVTLV(body, copyStrings)
 	if err != nil {
 		return 0, ZapKVValue{}, err
 	}
@@ -493,6 +545,10 @@ func DecodeZapKVResponse(frame []byte) (status uint32, val ZapKVValue, err error
 // ReadZapKVFrame reads one bounded self-framed ZAP v1 KV frame (ZAP_MSG_KV_BIN = 302)
 // directly from r, matching read_kv_frame in hanzoai/node/daemon/src/ha/kv_zap.rs.
 func ReadZapKVFrame(r io.Reader) ([]byte, error) {
+	return readZapKVFrameInto(r, nil)
+}
+
+func readZapKVFrameInto(r io.Reader, buf []byte) ([]byte, error) {
 	var hdr [ZAPKVHeaderSize]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return nil, err
@@ -504,7 +560,12 @@ func ReadZapKVFrame(r io.Reader) ([]byte, error) {
 	if msgType != ZAPMsgKVBin {
 		return nil, fmt.Errorf("kv zap: unsupported msg_type %d (want %d)", msgType, ZAPMsgKVBin)
 	}
-	frame := make([]byte, total)
+	var frame []byte
+	if cap(buf) >= total {
+		frame = buf[:total]
+	} else {
+		frame = make([]byte, total)
+	}
 	copy(frame[:ZAPKVHeaderSize], hdr[:])
 	if total > ZAPKVHeaderSize {
 		if _, err := io.ReadFull(r, frame[ZAPKVHeaderSize:]); err != nil {
@@ -934,11 +995,19 @@ func (opt *Options) initZAP() {
 // ── Pooled Pure-PQ ZAP Connection Manager ────────────────────────────────────
 
 type zapConn struct {
-	netConn   net.Conn
-	rd        *bufio.Reader
-	wr        *bufio.Writer
-	createdAt time.Time
-	usedAt    time.Time
+	netConn     net.Conn
+	rd          *bufio.Reader
+	wr          *bufio.Writer
+	rxBuf       []byte
+	deadlineSet bool
+	createdAt   time.Time
+	usedAt      time.Time
+}
+
+func (zc *zapConn) shrinkRxBuf() {
+	if cap(zc.rxBuf) > zapPoolMaxBufCap {
+		zc.rxBuf = nil
+	}
 }
 
 func (zc *zapConn) close() {
@@ -965,8 +1034,8 @@ type zapConnPool struct {
 	closed bool
 	idle   []*zapConn
 
-	tlsMu  sync.Mutex
-	tlsCfg *tls.Config
+	tlsMu     sync.Mutex
+	tlsCached atomic.Pointer[tls.Config]
 }
 
 func newZapConnPool(opt *Options) *zapConnPool {
@@ -984,11 +1053,14 @@ func newZapConnPool(opt *Options) *zapConnPool {
 }
 
 func (p *zapConnPool) resolveTLSConfig() (*tls.Config, error) {
+	if cfg := p.tlsCached.Load(); cfg != nil {
+		return cfg, nil
+	}
 	p.tlsMu.Lock()
 	defer p.tlsMu.Unlock()
 
-	if p.tlsCfg != nil {
-		return p.tlsCfg, nil
+	if cfg := p.tlsCached.Load(); cfg != nil {
+		return cfg, nil
 	}
 	var (
 		cfg *tls.Config
@@ -1002,7 +1074,7 @@ func (p *zapConnPool) resolveTLSConfig() (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	p.tlsCfg = cfg
+	p.tlsCached.Store(cfg)
 	return cfg, nil
 }
 
@@ -1127,7 +1199,7 @@ func (p *zapConnPool) dial(ctx context.Context) (*zapConn, error) {
 		if err != nil {
 			return nil, err
 		}
-		tlsConn := tls.Client(rawConn, tlsCfg.Clone())
+		tlsConn := tls.Client(rawConn, tlsCfg)
 		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
 			_ = rawConn.Close()
 			return nil, err
@@ -1221,187 +1293,276 @@ func (p *zapConnPool) setDeadline(ctx context.Context, zc *zapConn, timeout time
 			dl = ctxDL
 		}
 	}
+	if dl.IsZero() {
+		if !zc.deadlineSet {
+			return nil
+		}
+		zc.deadlineSet = false
+		return zc.netConn.SetDeadline(time.Time{})
+	}
+	zc.deadlineSet = true
 	return zc.netConn.SetDeadline(dl)
 }
 
 func (p *zapConnPool) clearDeadline(zc *zapConn) {
+	if !zc.deadlineSet {
+		return
+	}
+	zc.deadlineSet = false
 	_ = zc.netConn.SetDeadline(time.Time{})
 }
 
-func (p *zapConnPool) roundTrip(ctx context.Context, zc *zapConn, reqFrame []byte, writeTimeout, readTimeout time.Duration) (uint32, ZapKVValue, error) {
+func (p *zapConnPool) roundTripFrame(ctx context.Context, zc *zapConn, reqFrame []byte, writeTimeout, readTimeout time.Duration) ([]byte, error) {
 	if err := p.setDeadline(ctx, zc, writeTimeout); err != nil {
-		return 0, ZapKVValue{}, err
+		return nil, err
 	}
 	if err := WriteZapKVFrame(zc.wr, reqFrame); err != nil {
-		return 0, ZapKVValue{}, err
+		return nil, err
 	}
 	if err := zc.wr.Flush(); err != nil {
-		return 0, ZapKVValue{}, err
+		return nil, err
 	}
 	if err := p.setDeadline(ctx, zc, readTimeout); err != nil {
-		return 0, ZapKVValue{}, err
+		return nil, err
 	}
-	respFrame, err := ReadZapKVFrame(zc.rd)
+	respFrame, err := readZapKVFrameInto(zc.rd, zc.rxBuf)
 	if err != nil {
-		return 0, ZapKVValue{}, err
+		return nil, err
 	}
+	zc.rxBuf = respFrame
 	p.clearDeadline(zc)
-	return DecodeZapKVResponse(respFrame)
+	return respFrame, nil
 }
 
 // ── Cmder <-> Binary ZAP 302 Bridge ──────────────────────────────────────────
 
-func encodeCmderZAPArgs(cmd Cmder) (string, [][]byte, error) {
+// appendCmderZapFrame encodes cmd directly into dst as one 8-byte aligned
+// binary ZAP v1 KV frame (ZAP_MSG_KV_BIN = 302) with zero intermediate slices.
+func appendCmderZapFrame(dst []byte, db uint32, cmd Cmder) ([]byte, error) {
 	rawArgs := cmd.Args()
 	if len(rawArgs) == 0 {
-		return "", nil, errors.New("kv zap: empty command")
+		return nil, errors.New("kv zap: empty command")
 	}
-	opBytes, err := marshalZAPArg(rawArgs[0])
+
+	start := len(dst)
+	buf := append(dst, zapZeroHeaderRoot[:]...)
+
+	const rootOff = ZAPKVHeaderSize
+	const opOff = rootOff + ZAPKVRootSize
+	opAbs := start + opOff
+
+	var err error
+	buf, err = appendZAPArg(buf, rawArgs[0])
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
-	op := strings.ToUpper(string(opBytes))
-	if len(rawArgs) == 1 {
-		return op, nil, nil
+	opLen := len(buf) - opAbs
+	if opLen == 0 || opLen > ZAPKVMaxCmdLen {
+		return nil, fmt.Errorf("kv zap: invalid command opcode length %d", opLen)
 	}
-	args := make([][]byte, len(rawArgs)-1)
-	for i := 1; i < len(rawArgs); i++ {
-		b, err := marshalZAPArg(rawArgs[i])
-		if err != nil {
-			return "", nil, err
+	for i := opAbs; i < opAbs+opLen; i++ {
+		ch := buf[i]
+		if ch >= 'a' && ch <= 'z' {
+			ch -= 'a' - 'A'
+			buf[i] = ch
 		}
-		args[i-1] = b
+		if ch < 0x21 || ch > 0x7E || ch == '/' || ch == '{' {
+			return nil, errors.New("kv zap: invalid command opcode characters")
+		}
 	}
-	return op, args, nil
+
+	argsOff := 0
+	argsBlobLen := 0
+	if argc := len(rawArgs) - 1; argc > 0 {
+		if argc > ZAPKVMaxArgs {
+			return nil, fmt.Errorf("kv zap: too many args (%d > %d)", argc, ZAPKVMaxArgs)
+		}
+		argsAbs := len(buf)
+		argsOff = argsAbs - start
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(argc))
+		for i := 1; i < len(rawArgs); i++ {
+			lenPos := len(buf)
+			buf = append(buf, 0, 0, 0, 0)
+			valStart := len(buf)
+			buf, err = appendZAPArg(buf, rawArgs[i])
+			if err != nil {
+				return nil, err
+			}
+			argLen := len(buf) - valStart
+			if argLen > ZAPKVMaxFrame {
+				return nil, errors.New("kv zap: arg too large")
+			}
+			if len(buf)-argsAbs > ZAPKVMaxFrame {
+				return nil, errors.New("kv zap: args exceed max frame size")
+			}
+			binary.LittleEndian.PutUint32(buf[lenPos:lenPos+4], uint32(argLen))
+		}
+		argsBlobLen = len(buf) - argsAbs
+	}
+
+	frameLen := len(buf) - start
+	if rem := frameLen & 7; rem != 0 {
+		pad := 8 - rem
+		buf = append(buf, zapZeroPad[:pad]...)
+		frameLen += pad
+	}
+	if frameLen > ZAPKVMaxFrame {
+		return nil, fmt.Errorf("kv zap: request frame too large (%d > %d)", frameLen, ZAPKVMaxFrame)
+	}
+
+	f := buf[start : start+frameLen]
+	copy(f[0:4], zapKVMagic[:])
+	binary.LittleEndian.PutUint16(f[4:6], ZAPKVVersion)
+	binary.LittleEndian.PutUint16(f[6:8], ZAPMsgKVBin)
+	binary.LittleEndian.PutUint32(f[8:12], uint32(rootOff))
+	binary.LittleEndian.PutUint32(f[12:16], uint32(frameLen))
+	binary.LittleEndian.PutUint32(f[rootOff+zapReqDBOffset:rootOff+zapReqDBOffset+4], db)
+
+	opPos := rootOff + zapReqOpOffset
+	binary.LittleEndian.PutUint32(f[opPos:opPos+4], uint32(int32(opOff-opPos)))
+	binary.LittleEndian.PutUint32(f[opPos+4:opPos+8], uint32(opLen))
+
+	if argsBlobLen > 0 {
+		argsPos := rootOff + zapReqArgsOffset
+		binary.LittleEndian.PutUint32(f[argsPos:argsPos+4], uint32(int32(argsOff-argsPos)))
+		binary.LittleEndian.PutUint32(f[argsPos+4:argsPos+8], uint32(argsBlobLen))
+	}
+
+	return buf, nil
 }
 
-// marshalZAPArg mirrors internal/proto.Writer.WriteArg byte-for-byte.
-func marshalZAPArg(v interface{}) ([]byte, error) {
+// appendZAPArg appends the wire representation of v into dst, matching
+// internal/proto.Writer.WriteArg byte-for-byte with zero intermediate heap allocs.
+func appendZAPArg(dst []byte, v interface{}) ([]byte, error) {
 	switch v := v.(type) {
 	case nil:
-		return nil, nil
+		return dst, nil
 	case string:
-		return []byte(v), nil
+		return append(dst, v...), nil
 	case *string:
 		if v == nil {
-			return nil, nil
+			return dst, nil
 		}
-		return []byte(*v), nil
+		return append(dst, *v...), nil
 	case []byte:
-		return v, nil
+		return append(dst, v...), nil
 	case int:
-		return strconv.AppendInt(nil, int64(v), 10), nil
+		return strconv.AppendInt(dst, int64(v), 10), nil
 	case *int:
 		if v == nil {
-			return []byte{'0'}, nil
+			return append(dst, '0'), nil
 		}
-		return strconv.AppendInt(nil, int64(*v), 10), nil
+		return strconv.AppendInt(dst, int64(*v), 10), nil
 	case int8:
-		return strconv.AppendInt(nil, int64(v), 10), nil
+		return strconv.AppendInt(dst, int64(v), 10), nil
 	case *int8:
 		if v == nil {
-			return []byte{'0'}, nil
+			return append(dst, '0'), nil
 		}
-		return strconv.AppendInt(nil, int64(*v), 10), nil
+		return strconv.AppendInt(dst, int64(*v), 10), nil
 	case int16:
-		return strconv.AppendInt(nil, int64(v), 10), nil
+		return strconv.AppendInt(dst, int64(v), 10), nil
 	case *int16:
 		if v == nil {
-			return []byte{'0'}, nil
+			return append(dst, '0'), nil
 		}
-		return strconv.AppendInt(nil, int64(*v), 10), nil
+		return strconv.AppendInt(dst, int64(*v), 10), nil
 	case int32:
-		return strconv.AppendInt(nil, int64(v), 10), nil
+		return strconv.AppendInt(dst, int64(v), 10), nil
 	case *int32:
 		if v == nil {
-			return []byte{'0'}, nil
+			return append(dst, '0'), nil
 		}
-		return strconv.AppendInt(nil, int64(*v), 10), nil
+		return strconv.AppendInt(dst, int64(*v), 10), nil
 	case int64:
-		return strconv.AppendInt(nil, v, 10), nil
+		return strconv.AppendInt(dst, v, 10), nil
 	case *int64:
 		if v == nil {
-			return []byte{'0'}, nil
+			return append(dst, '0'), nil
 		}
-		return strconv.AppendInt(nil, *v, 10), nil
+		return strconv.AppendInt(dst, *v, 10), nil
 	case uint:
-		return strconv.AppendUint(nil, uint64(v), 10), nil
+		return strconv.AppendUint(dst, uint64(v), 10), nil
 	case *uint:
 		if v == nil {
-			return []byte{'0'}, nil
+			return append(dst, '0'), nil
 		}
-		return strconv.AppendUint(nil, uint64(*v), 10), nil
+		return strconv.AppendUint(dst, uint64(*v), 10), nil
 	case uint8:
-		return strconv.AppendUint(nil, uint64(v), 10), nil
+		return strconv.AppendUint(dst, uint64(v), 10), nil
 	case *uint8:
 		if v == nil {
-			return nil, nil
+			return dst, nil
 		}
-		return strconv.AppendUint(nil, uint64(*v), 10), nil
+		return strconv.AppendUint(dst, uint64(*v), 10), nil
 	case uint16:
-		return strconv.AppendUint(nil, uint64(v), 10), nil
+		return strconv.AppendUint(dst, uint64(v), 10), nil
 	case *uint16:
 		if v == nil {
-			return []byte{'0'}, nil
+			return append(dst, '0'), nil
 		}
-		return strconv.AppendUint(nil, uint64(*v), 10), nil
+		return strconv.AppendUint(dst, uint64(*v), 10), nil
 	case uint32:
-		return strconv.AppendUint(nil, uint64(v), 10), nil
+		return strconv.AppendUint(dst, uint64(v), 10), nil
 	case *uint32:
 		if v == nil {
-			return []byte{'0'}, nil
+			return append(dst, '0'), nil
 		}
-		return strconv.AppendUint(nil, uint64(*v), 10), nil
+		return strconv.AppendUint(dst, uint64(*v), 10), nil
 	case uint64:
-		return strconv.AppendUint(nil, v, 10), nil
+		return strconv.AppendUint(dst, v, 10), nil
 	case *uint64:
 		if v == nil {
-			return []byte{'0'}, nil
+			return append(dst, '0'), nil
 		}
-		return strconv.AppendUint(nil, *v, 10), nil
+		return strconv.AppendUint(dst, *v, 10), nil
 	case float32:
-		return strconv.AppendFloat(nil, float64(v), 'f', -1, 64), nil
+		return strconv.AppendFloat(dst, float64(v), 'f', -1, 64), nil
 	case *float32:
 		if v == nil {
-			return []byte{'0'}, nil
+			return append(dst, '0'), nil
 		}
-		return strconv.AppendFloat(nil, float64(*v), 'f', -1, 64), nil
+		return strconv.AppendFloat(dst, float64(*v), 'f', -1, 64), nil
 	case float64:
-		return strconv.AppendFloat(nil, v, 'f', -1, 64), nil
+		return strconv.AppendFloat(dst, v, 'f', -1, 64), nil
 	case *float64:
 		if v == nil {
-			return []byte{'0'}, nil
+			return append(dst, '0'), nil
 		}
-		return strconv.AppendFloat(nil, *v, 'f', -1, 64), nil
+		return strconv.AppendFloat(dst, *v, 'f', -1, 64), nil
 	case bool:
 		if v {
-			return []byte{'1'}, nil
+			return append(dst, '1'), nil
 		}
-		return []byte{'0'}, nil
+		return append(dst, '0'), nil
 	case *bool:
 		if v == nil || !*v {
-			return []byte{'0'}, nil
+			return append(dst, '0'), nil
 		}
-		return []byte{'1'}, nil
+		return append(dst, '1'), nil
 	case time.Time:
-		return v.AppendFormat(nil, time.RFC3339Nano), nil
+		return v.AppendFormat(dst, time.RFC3339Nano), nil
 	case *time.Time:
 		if v == nil {
 			var zero time.Time
-			return zero.AppendFormat(nil, time.RFC3339Nano), nil
+			return zero.AppendFormat(dst, time.RFC3339Nano), nil
 		}
-		return v.AppendFormat(nil, time.RFC3339Nano), nil
+		return v.AppendFormat(dst, time.RFC3339Nano), nil
 	case time.Duration:
-		return strconv.AppendInt(nil, v.Nanoseconds(), 10), nil
+		return strconv.AppendInt(dst, v.Nanoseconds(), 10), nil
 	case *time.Duration:
 		if v == nil {
-			return []byte{'0'}, nil
+			return append(dst, '0'), nil
 		}
-		return strconv.AppendInt(nil, v.Nanoseconds(), 10), nil
+		return strconv.AppendInt(dst, v.Nanoseconds(), 10), nil
 	case encoding.BinaryMarshaler:
-		return v.MarshalBinary()
+		b, err := v.MarshalBinary()
+		if err != nil {
+			return nil, err
+		}
+		return append(dst, b...), nil
 	case net.IP:
-		return []byte(v), nil
+		return append(dst, v...), nil
 	default:
 		return nil, fmt.Errorf("kv: can't marshal %T (implement encoding.BinaryMarshaler)", v)
 	}
@@ -1427,24 +1588,6 @@ func appendRESPError(buf []byte, msg string) []byte {
 	buf = append(buf, proto.RespError)
 	buf = append(buf, msg...)
 	return append(buf, '\r', '\n')
-}
-
-// zapValueToRESP converts a decoded binary TLV ZapKVValue into an in-memory RESP
-// byte slice solely for populating any Cmder via cmd.readReply(proto.NewReader(...)).
-// Zero RESP bytes ever cross the network.
-func zapValueToRESP(status uint32, val ZapKVValue) []byte {
-	var buf []byte
-	if val.Kind == ZAPValError {
-		return appendRESPError(buf, val.Err)
-	}
-	if status != 0 && status != 200 {
-		msg := fmt.Sprintf("ERR zap kv status %d", status)
-		if val.Kind == ZAPValString && len(val.Bytes) > 0 {
-			msg = string(val.Bytes)
-		}
-		return appendRESPError(buf, msg)
-	}
-	return appendZapValueAsRESP(buf, val)
 }
 
 func appendZapValueAsRESP(buf []byte, val ZapKVValue) []byte {
@@ -1494,10 +1637,253 @@ func appendZapValueAsRESP(buf []byte, val ZapKVValue) []byte {
 	}
 }
 
+func parseZAPError(msg string) error {
+	b := make([]byte, 1+len(msg))
+	b[0] = proto.RespError
+	copy(b[1:], msg)
+	return proto.ParseErrorReply(b)
+}
+
+func zapBytesToOwnedString(b []byte) string {
+	switch len(b) {
+	case 0:
+		return ""
+	case 2:
+		if bytes.Equal(b, zapOKBytes) {
+			return "OK"
+		}
+	case 4:
+		if bytes.Equal(b, zapPONGBytes) {
+			return "PONG"
+		}
+	}
+	return string(b)
+}
+
+func zapValueToString(val ZapKVValue) (string, bool) {
+	switch val.Kind {
+	case ZAPValString:
+		return zapBytesToOwnedString(val.Bytes), true
+	case ZAPValInt64:
+		return strconv.FormatInt(val.Int64, 10), true
+	case ZAPValBool:
+		return strconv.FormatBool(val.Bool), true
+	case ZAPValDouble:
+		switch {
+		case math.IsNaN(val.Double):
+			return "nan", true
+		case math.IsInf(val.Double, 1):
+			return "inf", true
+		case math.IsInf(val.Double, -1):
+			return "-inf", true
+		default:
+			return strconv.FormatFloat(val.Double, 'g', -1, 64), true
+		}
+	default:
+		return "", false
+	}
+}
+
+func zapValueToSliceElement(val ZapKVValue) (interface{}, bool) {
+	switch val.Kind {
+	case ZAPValNull:
+		return nil, true
+	case ZAPValString:
+		return zapBytesToOwnedString(val.Bytes), true
+	case ZAPValInt64:
+		return val.Int64, true
+	case ZAPValBool:
+		return val.Bool, true
+	case ZAPValDouble:
+		return val.Double, true
+	case ZAPValArray:
+		out := make([]interface{}, len(val.Array))
+		for i, elem := range val.Array {
+			v, ok := zapValueToSliceElement(elem)
+			if !ok {
+				return nil, false
+			}
+			out[i] = v
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func appendZapValueToRESP(dst []byte, status uint32, val ZapKVValue) []byte {
+	if val.Kind == ZAPValError {
+		return appendRESPError(dst, val.Err)
+	}
+	if status != 0 && status != 200 {
+		msg := fmt.Sprintf("ERR zap kv status %d", status)
+		if val.Kind == ZAPValString && len(val.Bytes) > 0 {
+			msg = string(val.Bytes)
+		}
+		return appendRESPError(dst, msg)
+	}
+	return appendZapValueAsRESP(dst, val)
+}
+
 func applyZAPReplyToCmder(cmd Cmder, status uint32, val ZapKVValue) error {
-	resp := zapValueToRESP(status, val)
-	rd := proto.NewReaderSize(bytes.NewReader(resp), max(len(resp), 64))
-	err := cmd.readReply(rd)
+	if val.Kind == ZAPValError {
+		err := parseZAPError(val.Err)
+		cmd.SetErr(err)
+		return err
+	}
+	if status != 0 && status != 200 {
+		msg := fmt.Sprintf("ERR zap kv status %d", status)
+		if val.Kind == ZAPValString && len(val.Bytes) > 0 {
+			msg = string(val.Bytes)
+		}
+		err := parseZAPError(msg)
+		cmd.SetErr(err)
+		return err
+	}
+
+	switch c := cmd.(type) {
+	case *StringCmd:
+		if val.Kind == ZAPValNull {
+			c.val = ""
+			c.SetErr(Nil)
+			return Nil
+		}
+		if s, ok := zapValueToString(val); ok {
+			c.val = s
+			c.SetErr(nil)
+			return nil
+		}
+	case *StatusCmd:
+		if val.Kind == ZAPValNull {
+			c.val = ""
+			c.SetErr(Nil)
+			return Nil
+		}
+		if s, ok := zapValueToString(val); ok {
+			c.val = s
+			c.SetErr(nil)
+			return nil
+		}
+	case *IntCmd:
+		switch val.Kind {
+		case ZAPValNull:
+			c.val = 0
+			c.SetErr(Nil)
+			return Nil
+		case ZAPValInt64:
+			c.val = val.Int64
+			c.SetErr(nil)
+			return nil
+		case ZAPValString:
+			if n, err := util.ParseInt(val.Bytes, 10, 64); err == nil {
+				c.val = n
+				c.SetErr(nil)
+				return nil
+			}
+		}
+	case *BoolCmd:
+		switch val.Kind {
+		case ZAPValNull:
+			c.val = false
+			c.SetErr(nil)
+			return nil
+		case ZAPValBool:
+			c.val = val.Bool
+			c.SetErr(nil)
+			return nil
+		case ZAPValInt64:
+			c.val = val.Int64 == 1
+			c.SetErr(nil)
+			return nil
+		case ZAPValString:
+			s := util.BytesToString(val.Bytes)
+			c.val = s == "OK" || s == "1" || s == "true"
+			c.SetErr(nil)
+			return nil
+		}
+	case *FloatCmd:
+		switch val.Kind {
+		case ZAPValNull:
+			c.val = 0
+			c.SetErr(Nil)
+			return Nil
+		case ZAPValDouble:
+			c.val = val.Double
+			c.SetErr(nil)
+			return nil
+		case ZAPValString:
+			if f, err := strconv.ParseFloat(util.BytesToString(val.Bytes), 64); err == nil {
+				c.val = f
+				c.SetErr(nil)
+				return nil
+			}
+		}
+	case *StringSliceCmd:
+		switch val.Kind {
+		case ZAPValNull:
+			c.SetErr(Nil)
+			return Nil
+		case ZAPValArray:
+			out := make([]string, len(val.Array))
+			okAll := true
+			for i, elem := range val.Array {
+				if elem.Kind == ZAPValNull {
+					out[i] = ""
+					continue
+				}
+				s, ok := zapValueToString(elem)
+				if !ok {
+					okAll = false
+					break
+				}
+				out[i] = s
+			}
+			if okAll {
+				c.val = out
+				c.SetErr(nil)
+				return nil
+			}
+		}
+	case *SliceCmd:
+		switch val.Kind {
+		case ZAPValNull:
+			c.SetErr(Nil)
+			return Nil
+		case ZAPValArray:
+			out := make([]interface{}, len(val.Array))
+			okAll := true
+			for i, elem := range val.Array {
+				v, ok := zapValueToSliceElement(elem)
+				if !ok {
+					okAll = false
+					break
+				}
+				out[i] = v
+			}
+			if okAll {
+				c.val = out
+				c.SetErr(nil)
+				return nil
+			}
+		}
+	}
+
+	return applyZAPReplyViaRESP(cmd, status, val)
+}
+
+func applyZAPReplyViaRESP(cmd Cmder, status uint32, val ZapKVValue) error {
+	bp := getZapBuf()
+	resp := appendZapValueToRESP((*bp)[:0], status, val)
+	*bp = resp
+
+	rr := zapRespReaderPool.Get().(*zapPooledRespReader)
+	rr.br.Reset(resp)
+	rr.pr.Reset(&rr.br)
+	err := cmd.readReply(rr.pr)
+	rr.br.Reset(nil)
+	zapRespReaderPool.Put(rr)
+	putZapBuf(bp)
+
 	cmd.SetErr(err)
 	return err
 }
@@ -1505,18 +1891,17 @@ func applyZAPReplyToCmder(cmd Cmder, status uint32, val ZapKVValue) error {
 // ── baseClient ZAP Execution Hooks ───────────────────────────────────────────
 
 func (c *baseClient) ensureZAPPool() *zapConnPool {
-	c.optLock.RLock()
-	zp := c.zapPool
-	c.optLock.RUnlock()
-	if zp != nil {
+	if zp := c.zapPool.Load(); zp != nil {
 		return zp
 	}
 	c.optLock.Lock()
 	defer c.optLock.Unlock()
-	if c.zapPool == nil {
-		c.zapPool = newZapConnPool(c.opt)
+	if zp := c.zapPool.Load(); zp != nil {
+		return zp
 	}
-	return c.zapPool
+	zp := newZapConnPool(c.opt)
+	c.zapPool.Store(zp)
+	return zp
 }
 
 func (c *baseClient) zapDB() uint32 {
@@ -1547,16 +1932,15 @@ func (c *baseClient) zapExecSingle(ctx context.Context, cmd Cmder) error {
 		cmd.SetErr(c.opt.zapInitErr)
 		return c.opt.zapInitErr
 	}
-	op, args, err := encodeCmderZAPArgs(cmd)
+	bp := getZapBuf()
+	reqFrame, err := appendCmderZapFrame((*bp)[:0], c.zapDB(), cmd)
 	if err != nil {
+		putZapBuf(bp)
 		cmd.SetErr(err)
 		return err
 	}
-	reqFrame, err := EncodeZapKVRequest(c.zapDB(), op, args)
-	if err != nil {
-		cmd.SetErr(err)
-		return err
-	}
+	*bp = reqFrame
+	defer putZapBuf(bp)
 
 	zp := c.ensureZAPPool()
 	readTimeout := c.cmdTimeout(cmd)
@@ -1568,7 +1952,14 @@ func (c *baseClient) zapExecSingle(ctx context.Context, cmd Cmder) error {
 			return err
 		}
 
-		status, val, rtErr := zp.roundTrip(ctx, zc, reqFrame, c.opt.WriteTimeout, readTimeout)
+		respFrame, rtErr := zp.roundTripFrame(ctx, zc, reqFrame, c.opt.WriteTimeout, readTimeout)
+		var (
+			status uint32
+			val    ZapKVValue
+		)
+		if rtErr == nil {
+			status, val, rtErr = decodeZapKVResponseView(respFrame)
+		}
 		if rtErr != nil {
 			zc.close()
 			// Reconnect once if a pooled idle connection went stale (EOF/reset).
@@ -1579,8 +1970,10 @@ func (c *baseClient) zapExecSingle(ctx context.Context, cmd Cmder) error {
 			return rtErr
 		}
 
+		applyErr := applyZAPReplyToCmder(cmd, status, val)
+		zc.shrinkRxBuf()
 		zp.put(zc)
-		return applyZAPReplyToCmder(cmd, status, val)
+		return applyErr
 	}
 
 	err = errors.New("kv zap: exhausted reconnect attempts")
@@ -1598,20 +1991,20 @@ func (c *baseClient) zapProcessPipeline(ctx context.Context, cmds []Cmder) error
 	}
 
 	db := c.zapDB()
-	frames := make([][]byte, len(cmds))
-	for i, cmd := range cmds {
-		op, args, err := encodeCmderZAPArgs(cmd)
+	bp := getZapBuf()
+	batch := (*bp)[:0]
+	for _, cmd := range cmds {
+		var err error
+		batch, err = appendCmderZapFrame(batch, db, cmd)
 		if err != nil {
+			*bp = batch
+			putZapBuf(bp)
 			setCmdsErr(cmds, err)
 			return err
 		}
-		frame, err := EncodeZapKVRequest(db, op, args)
-		if err != nil {
-			setCmdsErr(cmds, err)
-			return err
-		}
-		frames[i] = frame
 	}
+	*bp = batch
+	defer putZapBuf(bp)
 
 	zp := c.ensureZAPPool()
 
@@ -1627,12 +2020,7 @@ func (c *baseClient) zapProcessPipeline(ctx context.Context, cmds []Cmder) error
 			setCmdsErr(cmds, err)
 			return err
 		}
-		var writeErr error
-		for _, frame := range frames {
-			if writeErr = WriteZapKVFrame(zc.wr, frame); writeErr != nil {
-				break
-			}
-		}
+		_, writeErr := zc.wr.Write(batch)
 		if writeErr == nil {
 			writeErr = zc.wr.Flush()
 		}
@@ -1652,7 +2040,7 @@ func (c *baseClient) zapProcessPipeline(ctx context.Context, cmds []Cmder) error
 		}
 		var readErr error
 		for i, cmd := range cmds {
-			respFrame, err := ReadZapKVFrame(zc.rd)
+			respFrame, err := readZapKVFrameInto(zc.rd, zc.rxBuf)
 			if err != nil {
 				readErr = err
 				zc.close()
@@ -1662,7 +2050,8 @@ func (c *baseClient) zapProcessPipeline(ctx context.Context, cmds []Cmder) error
 				setCmdsErr(cmds[i:], err)
 				return err
 			}
-			status, val, err := DecodeZapKVResponse(respFrame)
+			zc.rxBuf = respFrame
+			status, val, err := decodeZapKVResponseView(respFrame)
 			if err != nil {
 				zc.close()
 				setCmdsErr(cmds[i:], err)
@@ -1675,6 +2064,7 @@ func (c *baseClient) zapProcessPipeline(ctx context.Context, cmds []Cmder) error
 			continue
 		}
 
+		zc.shrinkRxBuf()
 		zp.clearDeadline(zc)
 		zp.put(zc)
 		return cmdsFirstErr(cmds)
@@ -1695,20 +2085,20 @@ func (c *baseClient) zapProcessTxPipeline(ctx context.Context, cmds []Cmder) err
 	}
 
 	db := c.zapDB()
-	frames := make([][]byte, len(cmds))
-	for i, cmd := range cmds {
-		op, args, err := encodeCmderZAPArgs(cmd)
+	bp := getZapBuf()
+	batch := (*bp)[:0]
+	for _, cmd := range cmds {
+		var err error
+		batch, err = appendCmderZapFrame(batch, db, cmd)
 		if err != nil {
+			*bp = batch
+			putZapBuf(bp)
 			setCmdsErr(cmds, err)
 			return err
 		}
-		frame, err := EncodeZapKVRequest(db, op, args)
-		if err != nil {
-			setCmdsErr(cmds, err)
-			return err
-		}
-		frames[i] = frame
 	}
+	*bp = batch
+	defer putZapBuf(bp)
 
 	zp := c.ensureZAPPool()
 	zc, _, err := zp.get(ctx)
@@ -1722,12 +2112,10 @@ func (c *baseClient) zapProcessTxPipeline(ctx context.Context, cmds []Cmder) err
 		setCmdsErr(cmds, err)
 		return err
 	}
-	for _, frame := range frames {
-		if err := WriteZapKVFrame(zc.wr, frame); err != nil {
-			zc.close()
-			setCmdsErr(cmds, err)
-			return err
-		}
+	if _, err := zc.wr.Write(batch); err != nil {
+		zc.close()
+		setCmdsErr(cmds, err)
+		return err
 	}
 	if err := zc.wr.Flush(); err != nil {
 		zc.close()
@@ -1746,13 +2134,14 @@ func (c *baseClient) zapProcessTxPipeline(ctx context.Context, cmds []Cmder) err
 	// Read MULTI + QUEUED replies.
 	var firstQueueErr error
 	for i := 0; i < len(cmds)-1; i++ {
-		respFrame, err := ReadZapKVFrame(zc.rd)
+		respFrame, err := readZapKVFrameInto(zc.rd, zc.rxBuf)
 		if err != nil {
 			zc.close()
 			setCmdsErr(cmds, err)
 			return err
 		}
-		status, val, err := DecodeZapKVResponse(respFrame)
+		zc.rxBuf = respFrame
+		status, val, err := decodeZapKVResponseView(respFrame)
 		if err != nil {
 			zc.close()
 			setCmdsErr(cmds, err)
@@ -1769,41 +2158,55 @@ func (c *baseClient) zapProcessTxPipeline(ctx context.Context, cmds []Cmder) err
 	}
 
 	// Read EXEC reply.
-	execFrame, err := ReadZapKVFrame(zc.rd)
+	execFrame, err := readZapKVFrameInto(zc.rd, zc.rxBuf)
 	if err != nil {
 		zc.close()
 		setCmdsErr(cmds, err)
 		return err
 	}
-	execStatus, execVal, err := DecodeZapKVResponse(execFrame)
+	zc.rxBuf = execFrame
+	execStatus, execVal, err := decodeZapKVResponseView(execFrame)
 	if err != nil {
 		zc.close()
 		setCmdsErr(cmds, err)
 		return err
 	}
-	zp.clearDeadline(zc)
-	zp.put(zc)
 
 	if firstQueueErr != nil {
+		zc.shrinkRxBuf()
+		zp.clearDeadline(zc)
+		zp.put(zc)
 		setCmdsErr(cmds, firstQueueErr)
 		return firstQueueErr
 	}
 	if execVal.Kind == ZAPValNull {
+		zc.shrinkRxBuf()
+		zp.clearDeadline(zc)
+		zp.put(zc)
 		setCmdsErr(cmds, TxFailedErr)
 		return TxFailedErr
 	}
 	if execVal.Kind == ZAPValError || (execStatus != 0 && execStatus != 200) {
 		execErr := applyZAPReplyToCmder(cmds[len(cmds)-1], execStatus, execVal)
+		zc.shrinkRxBuf()
+		zp.clearDeadline(zc)
+		zp.put(zc)
 		setCmdsErr(cmds, execErr)
 		return execErr
 	}
 	if execVal.Kind != ZAPValArray || len(execVal.Array) != len(innerCmds) {
 		err := fmt.Errorf("kv zap: unexpected EXEC reply (kind=0x%02x, len=%d, want=%d)", execVal.Kind, len(execVal.Array), len(innerCmds))
+		zc.shrinkRxBuf()
+		zp.clearDeadline(zc)
+		zp.put(zc)
 		setCmdsErr(cmds, err)
 		return err
 	}
 	for i, cmd := range innerCmds {
 		_ = applyZAPReplyToCmder(cmd, 200, execVal.Array[i])
 	}
+	zc.shrinkRxBuf()
+	zp.clearDeadline(zc)
+	zp.put(zc)
 	return cmdsFirstErr(innerCmds)
 }
