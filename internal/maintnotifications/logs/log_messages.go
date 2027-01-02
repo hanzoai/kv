@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"regexp"
 
-	"hanzo.ai/kv/v10/internal"
+	"hanzo.ai/kv/internal"
 )
 
 // appendJSONIfDebug appends JSON data to a message only if the global log level is Debug

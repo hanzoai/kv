@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 
-	"hanzo.ai/kv/v10/internal/proto"
-	"hanzo.ai/kv/v10/internal/util"
+	"hanzo.ai/kv/internal/proto"
+	"hanzo.ai/kv/internal/util"
 )
 
 // -------------------------------------------

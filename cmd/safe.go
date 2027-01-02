@@ -1,7 +1,7 @@
 //go:build appengine
 // +build appengine
 
-package kvcmd
+package cmd
 
 func String(b []byte) string {
 	return string(b)

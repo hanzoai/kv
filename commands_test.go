@@ -11,9 +11,9 @@ import (
 	. "github.com/bsm/ginkgo/v2"
 	. "github.com/bsm/gomega"
 
-	"hanzo.ai/kv/v10"
-	"hanzo.ai/kv/v10/internal/proto"
-	"hanzo.ai/kv/v10/internal/routing"
+	"hanzo.ai/kv"
+	"hanzo.ai/kv/internal/proto"
+	"hanzo.ai/kv/internal/routing"
 )
 
 type TimeValue struct {

@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 type CommandRunnerStats struct {

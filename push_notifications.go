@@ -1,7 +1,7 @@
 package kv
 
 import (
-	"hanzo.ai/kv/v10/push"
+	"hanzo.ai/kv/push"
 )
 
 // NewPushNotificationProcessor creates a new push notification processor

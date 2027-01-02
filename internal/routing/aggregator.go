@@ -8,7 +8,7 @@ import (
 
 	"sync/atomic"
 
-	"hanzo.ai/kv/v10/internal/util"
+	"hanzo.ai/kv/internal/util"
 	uberAtomic "go.uber.org/atomic"
 )
 

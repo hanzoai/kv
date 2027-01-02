@@ -7,7 +7,7 @@ import (
 	"reflect"
 	"time"
 
-	"hanzo.ai/kv/v10/internal/util"
+	"hanzo.ai/kv/internal/util"
 )
 
 // Scan parses bytes `b` to `v` with appropriate type.

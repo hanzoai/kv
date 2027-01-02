@@ -5,8 +5,8 @@ import (
 	"strings"
 	"time"
 
-	"hanzo.ai/kv/v10"
-	redsynckv "hanzo.ai/kv/v10/lock/kv"
+	"hanzo.ai/kv"
+	redsynckv "hanzo.ai/kv/lock/kv"
 )
 
 type pool struct {

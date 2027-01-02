@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"hanzo.ai/kv/v10/internal/hashtag"
-	"hanzo.ai/kv/v10/internal/routing"
+	"hanzo.ai/kv/internal/hashtag"
+	"hanzo.ai/kv/internal/routing"
 )
 
 var (

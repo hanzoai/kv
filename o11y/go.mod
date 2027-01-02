@@ -1,14 +1,11 @@
-module hanzo.ai/kv/extra/kvotel/v10
+module hanzo.ai/kv/o11y
 
 go 1.27.5
 
-replace hanzo.ai/kv/v10 => ../..
-
-replace hanzo.ai/kv/extra/kvcmd/v10 => ../kvcmd
+replace hanzo.ai/kv => ..
 
 require (
-	hanzo.ai/kv/extra/kvcmd/v10 v10.0.0
-	hanzo.ai/kv/v10 v10.0.0
+	hanzo.ai/kv v1.0.0
 	go.opentelemetry.io/otel v1.22.0
 	go.opentelemetry.io/otel/metric v1.22.0
 	go.opentelemetry.io/otel/sdk v1.22.0
@@ -22,9 +19,4 @@ require (
 	github.com/go-logr/stdr v1.2.2 // indirect
 	go.uber.org/atomic v1.11.0 // indirect
 	golang.org/x/sys v0.16.0 // indirect
-)
-
-retract (
-	v9.7.2 // This version was accidentally released. Please use version 9.7.3 instead.
-	v9.5.3 // This version was accidentally released. Please use version 9.6.0 instead.
 )

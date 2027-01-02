@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"hanzo.ai/kv/v10"
-	"hanzo.ai/kv/v10/helper"
+	"hanzo.ai/kv"
+	"hanzo.ai/kv/helper"
 )
 
 func init() {

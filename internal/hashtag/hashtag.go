@@ -3,7 +3,7 @@ package hashtag
 import (
 	"strings"
 
-	"hanzo.ai/kv/v10/internal/rand"
+	"hanzo.ai/kv/internal/rand"
 )
 
 const slotNumber = 16384

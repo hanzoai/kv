@@ -1,4 +1,4 @@
-package kvotel
+package o11y
 
 import (
 	"context"
@@ -13,12 +13,12 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.24.0"
 	"go.opentelemetry.io/otel/trace"
 
-	"hanzo.ai/kv/extra/kvcmd/v10"
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
+	kvcmd "hanzo.ai/kv/cmd"
 )
 
 const (
-	instrumName = "hanzo.ai/kv/extra/kvotel"
+	instrumName = "hanzo.ai/kv/o11y"
 )
 
 func InstrumentTracing(rdb kv.UniversalClient, opts ...TracingOption) error {
@@ -46,7 +46,7 @@ func InstrumentTracing(rdb kv.UniversalClient, opts ...TracingOption) error {
 		})
 		return nil
 	default:
-		return fmt.Errorf("kvotel: %T not supported", rdb)
+		return fmt.Errorf("o11y: %T not supported", rdb)
 	}
 }
 

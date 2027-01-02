@@ -11,8 +11,8 @@ import (
 
 	. "github.com/bsm/ginkgo/v2"
 	. "github.com/bsm/gomega"
-	"hanzo.ai/kv/v10"
-	"hanzo.ai/kv/v10/helper"
+	"hanzo.ai/kv"
+	"hanzo.ai/kv/helper"
 )
 
 func WaitForIndexing(c *kv.Client, index string) {

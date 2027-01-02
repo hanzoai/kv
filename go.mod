@@ -1,4 +1,4 @@
-module hanzo.ai/kv/v10
+module hanzo.ai/kv
 
 go 1.27.5
 
@@ -12,4 +12,3 @@ require (
 )
 
 require github.com/klauspost/cpuid/v2 v2.0.9 // indirect
-

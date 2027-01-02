@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/kv/v10/internal/interfaces"
+	"hanzo.ai/kv/internal/interfaces"
 )
 
 // MockClient implements interfaces.ClientInterface for testing

@@ -6,8 +6,12 @@ Canonical repository: `git@git.zt:hanzoai/kv.git` (promoted from `hanzoai/kv-go`
 
 | Path | Language / Artifact | Role |
 | :--- | :--- | :--- |
-| `.` (`go.mod`) | Go (`hanzo.ai/kv/v10`, package `kv`) | Root Go client + native Pure-PQ binary ZAP `302` transport (`zap_transport.go`). Canonical v10 module path (`hanzo.ai/kv/v10`); legacy v9 clients remain at `hanzoai/kv-go` (`v9.23.x`). |
-| `extra/kv{otel,cmd,prometheus,census}` | Go companion modules | Instrumentation & command extensions with independent module tags. |
+| `.` (`go.mod`) | Go (`hanzo.ai/kv`, package `kv`) | Root Go client + native Pure-PQ binary ZAP `302` transport (`zap_transport.go`). Canonical unversioned module path (`v1.0.0`+); legacy v9 clients remain at `hanzoai/kv-go` (`v9.23.x`). |
+| `mock/` | Go (`hanzo.ai/kv/mock`, package `kvmock`) | In-process test mock (`NewClientMock`, `NewClusterMock`) typed against `hanzo.ai/kv`. |
+| `lock/` | Go (`hanzo.ai/kv/lock`, `hanzo.ai/kv/lock/kv`, `hanzo.ai/kv/lock/kv/kvgo`) | Distributed mutex (`redsync`) and `kvgo.NewPool(kv.UniversalClient)` adapter. |
+| `cmd/` | Go (`hanzo.ai/kv/cmd`, package `cmd`) | Command string/argument formatting (`CmdString`, `CmdsString`, `AppendCmd`). |
+| `o11y/` | Go sub-module (`hanzo.ai/kv/o11y`, package `o11y`, tag `o11y/v1.x.x`) | Tracing and metrics hooks (`InstrumentTracing`, `InstrumentMetrics`). |
+| `metrics/` | Go sub-module (`hanzo.ai/kv/metrics`, package `metrics`, tag `metrics/v1.x.x`) | Pool stats collector (`NewCollector`). |
 | `rust/` | Rust crate `hanzo-kv` (`Cargo.toml`, `src/{lib.rs,codec.rs,transport.rs}`) | Native Pure-PQ mTLS 1.3 (`MLKEM1024` + `ML-DSA-65/87`, `Resumption::in_memory_sessions(64)`) + `0600` UDS binary ZAP `302` client (`get`, `set`, `set_ex`, `del`, `incr`, `cas_del`, `cas_extend`, `rate_limit`, `publish`, `ping`). |
 | `cpp/` | C99 / C++23 (`include/hanzo_kv.h`, `CMakeLists.txt`) | Header-only C99 FFI declaration + C++ RAII wrapper (`hanzo::kv`) aligned with `zapdb-ffi` (`include/zapdb.h`) and `ZAP_MSG_KV_BIN = 302`. |
 
@@ -22,17 +26,15 @@ Canonical repository: `git@git.zt:hanzoai/kv.git` (promoted from `hanzoai/kv-go`
 
 | Repo | Role |
 | :--- | :--- |
-| `hanzoai/kv` | This unified Go / Rust / C++ Pure-PQ ZAP `302` SDK |
+| `hanzoai/kv` | This unified Go (`hanzo.ai/kv`, `mock/`, `lock/`, `cmd/`, `o11y/`, `metrics/`) / Rust / C++ Pure-PQ ZAP `302` SDK |
 | `hanzoai/kv-v1` | Archived legacy C Valkey server fork |
 | `hanzokv/js` | TypeScript client (`@hanzo/kv`) |
-| `hanzokv/mock` | Test mock typed against this Go client |
-| `hanzokv/lock` | Distributed locks adapter |
 | `hanzoai/node` (`hanzod`) | Production KV server (`:9999` ZAP `302` + `/run/hanzo/zapdb.sock` on ZapDB) |
 
 ## Builds & Versioning
 
 - **CI Only:** Run builds and test suites in Factory CI (`hanzo build --cloud` / `hanzo test --cloud`), never on live cluster hosts (`dgx`, `evo`, `van`). Only formatting (`gofmt`, `rustfmt --check`) and `GOTOOLCHAIN=local go mod tidy` run locally.
-- **Versioning:** `v10.0.0`+ is the canonical ZapDB + Pure-PQ ZAP (`:9999`) generation (`hanzo.ai/kv/v10`, Rust `hanzo-kv 10.x`). The final Valkey-based C server was `v9.2.2` (`hanzoai/kv-v1`), and legacy v9 Go SDK releases remain at `hanzoai/kv-go` (`v9.23.x`). Always patch-bump within v10 (`v10.0.0` -> `v10.0.1`).
+- **Versioning:** `v1.0.0`+ is the canonical unversioned native ZapDB + Pure-PQ ZAP (`:9999`) release (`hanzo.ai/kv`, Rust `hanzo-kv 1.x`, C/C++ `1.x`). Legacy Valkey C server is archived at `hanzoai/kv-v1` (`v9.2.2`), and legacy v9 Go SDK releases remain at `hanzoai/kv-go` (`v9.23.x`). Stay `<= v1.x.x` and bump patch (`v1.0.0` -> `v1.0.1`).
 
 ## Canonical Standards (HIP-1528)
 - **Naming**: plain CS/systems nouns only (`db`, `lease`, `id`, `idempotency`, `redact`, `geo`, `meter`, `drain`, `rpc`, `cluster`, `testutil`); ban poetic/thesaurus-Latin names (`locus`, `tenure`, `mint`, `once`, `scrub`, `locate`, `supply`, `plane`, `coord`, `kit`, `seam`, `wire`, `forge`).

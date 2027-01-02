@@ -13,13 +13,13 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/dgryski/go-rendezvous" //nolint
-	"hanzo.ai/kv/v10/auth"
+	"hanzo.ai/kv/auth"
 
-	"hanzo.ai/kv/v10/internal"
-	"hanzo.ai/kv/v10/internal/hashtag"
-	"hanzo.ai/kv/v10/internal/pool"
-	"hanzo.ai/kv/v10/internal/proto"
-	"hanzo.ai/kv/v10/internal/rand"
+	"hanzo.ai/kv/internal"
+	"hanzo.ai/kv/internal/hashtag"
+	"hanzo.ai/kv/internal/pool"
+	"hanzo.ai/kv/internal/proto"
+	"hanzo.ai/kv/internal/rand"
 )
 
 var errRingShardsDown = errors.New("kv: all ring shards are down")

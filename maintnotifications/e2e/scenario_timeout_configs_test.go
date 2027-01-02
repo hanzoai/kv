@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	logs2 "hanzo.ai/kv/v10/internal/maintnotifications/logs"
-	"hanzo.ai/kv/v10/logging"
-	"hanzo.ai/kv/v10/maintnotifications"
+	logs2 "hanzo.ai/kv/internal/maintnotifications/logs"
+	"hanzo.ai/kv/logging"
+	"hanzo.ai/kv/maintnotifications"
 )
 
 // TestTimeoutConfigurationsPushNotifications tests push notifications with different timeout configurations

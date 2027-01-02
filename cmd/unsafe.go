@@ -1,7 +1,7 @@
 //go:build !appengine
 // +build !appengine
 
-package kvcmd
+package cmd
 
 import "unsafe"
 

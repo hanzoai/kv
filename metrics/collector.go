@@ -1,9 +1,9 @@
-package kvprometheus
+package metrics
 
 import (
 	"github.com/prometheus/client_golang/prometheus"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 // StatGetter provides a method to get pool statistics.

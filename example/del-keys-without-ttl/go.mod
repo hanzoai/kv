@@ -2,10 +2,10 @@ module hanzo.ai/kv/example/del-keys-without-ttl
 
 go 1.27.5
 
-replace hanzo.ai/kv/v10 => ../..
+replace hanzo.ai/kv => ../..
 
 require (
-	hanzo.ai/kv/v10 v10.0.0
+	hanzo.ai/kv v1.0.0
 	go.uber.org/zap v1.24.0
 )
 

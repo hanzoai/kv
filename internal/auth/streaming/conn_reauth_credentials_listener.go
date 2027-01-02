@@ -1,8 +1,8 @@
 package streaming
 
 import (
-	"hanzo.ai/kv/v10/auth"
-	"hanzo.ai/kv/v10/internal/pool"
+	"hanzo.ai/kv/auth"
+	"hanzo.ai/kv/internal/pool"
 )
 
 // ConnReAuthCredentialsListener is a credentials listener for a specific connection

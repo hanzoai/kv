@@ -8,7 +8,7 @@ Supported clients are `kv.Client`, `kv.ClusterClient`, `kv.Ring` and `kv.Univers
 
 ```go
 client := kv.NewClient(options)
-collector := kvprometheus.NewCollector(namespace, subsystem, client)
+collector := metrics.NewCollector(namespace, subsystem, client)
 prometheus.MustRegister(collector)
 ```
 

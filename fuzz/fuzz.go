@@ -7,7 +7,7 @@ import (
 	"context"
 	"time"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 var (

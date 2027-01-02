@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	"hanzo.ai/kv/v10/internal/util"
+	"hanzo.ai/kv/internal/util"
 )
 
 // structMap contains the map of struct fields for target structs

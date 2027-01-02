@@ -3,7 +3,7 @@ package streaming
 import (
 	"sync"
 
-	"hanzo.ai/kv/v10/auth"
+	"hanzo.ai/kv/auth"
 )
 
 // CredentialsListeners is a thread-safe collection of credentials listeners

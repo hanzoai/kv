@@ -7,9 +7,9 @@ import (
 	"net"
 	"strings"
 
-	"hanzo.ai/kv/v10/internal"
-	"hanzo.ai/kv/v10/internal/pool"
-	"hanzo.ai/kv/v10/internal/proto"
+	"hanzo.ai/kv/internal"
+	"hanzo.ai/kv/internal/pool"
+	"hanzo.ai/kv/internal/proto"
 )
 
 // ErrClosed performs any operation on the closed client will return this error.

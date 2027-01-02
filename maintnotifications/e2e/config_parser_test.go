@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/kv/v10"
-	"hanzo.ai/kv/v10/maintnotifications"
+	"hanzo.ai/kv"
+	"hanzo.ai/kv/maintnotifications"
 )
 
 // DatabaseEndpoint represents a single database endpoint configuration

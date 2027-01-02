@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 // HSET Benchmark Tests

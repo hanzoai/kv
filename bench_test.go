@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 func benchmarkKVClient(ctx context.Context, poolSize int) *kv.Client {

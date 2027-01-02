@@ -1,7 +1,7 @@
 package helper
 
 import (
-	"hanzo.ai/kv/v10/internal/util"
+	"hanzo.ai/kv/internal/util"
 	"github.com/zeebo/xxh3"
 )
 

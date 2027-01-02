@@ -5,7 +5,7 @@ import (
 	"slices"
 	"time"
 
-	"hanzo.ai/kv/v10/lock/kv"
+	"hanzo.ai/kv/lock/kv"
 )
 
 const (

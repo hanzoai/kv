@@ -34,8 +34,8 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/kv/v10"
-	"hanzo.ai/kv/v10/internal/pool"
+	"hanzo.ai/kv"
+	"hanzo.ai/kv/internal/pool"
 )
 
 // dummyDialer creates a mock connection for benchmarking

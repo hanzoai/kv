@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 func ExampleClient_LPush_and_lrange() {

@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"time"
 
-	"hanzo.ai/kv/v10/internal/util"
+	"hanzo.ai/kv/internal/util"
 )
 
 type writer interface {

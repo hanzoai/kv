@@ -27,10 +27,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"hanzo.ai/kv/v10/internal/pool"
-	"hanzo.ai/kv/v10/internal/proto"
-	"hanzo.ai/kv/v10/internal/util"
-	"hanzo.ai/kv/v10/maintnotifications"
+	"hanzo.ai/kv/internal/pool"
+	"hanzo.ai/kv/internal/proto"
+	"hanzo.ai/kv/internal/util"
+	"hanzo.ai/kv/maintnotifications"
 )
 
 // Native Pure-PQ mTLS 1.3 binary ZAP KV wire constants.

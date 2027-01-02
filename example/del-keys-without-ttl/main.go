@@ -8,7 +8,7 @@ import (
 
 	"go.uber.org/zap"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 func main() {

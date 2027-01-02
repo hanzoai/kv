@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"hanzo.ai/kv/v10/internal"
-	"hanzo.ai/kv/v10/internal/proto"
-	"hanzo.ai/kv/v10/internal/rand"
+	"hanzo.ai/kv/internal"
+	"hanzo.ai/kv/internal/proto"
+	"hanzo.ai/kv/internal/rand"
 )
 
 var (

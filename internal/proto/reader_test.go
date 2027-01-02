@@ -6,7 +6,7 @@ import (
 	"io"
 	"testing"
 
-	"hanzo.ai/kv/v10/internal/proto"
+	"hanzo.ai/kv/internal/proto"
 )
 
 func BenchmarkReader_ParseReply_Status(b *testing.B) {

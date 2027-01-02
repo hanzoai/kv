@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 func main() {

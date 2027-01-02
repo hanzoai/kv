@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 type mockCmdable interface {
@@ -391,7 +391,7 @@ func (m *mock) CustomMatch(fn CustomMatch) *mock {
 
 func (m *mock) ExpectationsWereMet() error {
 	if m.parent != nil {
-		return m.ExpectationsWereMet()
+		return m.parent.ExpectationsWereMet()
 	}
 	for _, e := range m.expected {
 		e.lock()
@@ -414,7 +414,7 @@ func (m *mock) UnexpectedCallsWereMade() (bool, []kv.Cmder) {
 
 func (m *mock) MatchExpectationsInOrder(b bool) {
 	if m.parent != nil {
-		m.MatchExpectationsInOrder(b)
+		m.parent.MatchExpectationsInOrder(b)
 		return
 	}
 	m.strictOrder = b

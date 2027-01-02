@@ -1,4 +1,4 @@
-package kvcmd
+package cmd
 
 import (
 	"encoding/hex"
@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 func CmdString(cmd kv.Cmder) string {

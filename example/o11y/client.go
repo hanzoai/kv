@@ -12,11 +12,11 @@ import (
 
 	"github.com/uptrace/uptrace-go/uptrace"
 
-	"hanzo.ai/kv/extra/kvotel/v10"
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
+	"hanzo.ai/kv/o11y"
 )
 
-var tracer = otel.Tracer("hanzo.ai/kv/example/otel")
+var tracer = otel.Tracer("hanzo.ai/kv/example/o11y")
 
 func main() {
 	ctx := context.Background()
@@ -33,10 +33,10 @@ func main() {
 	rdb := kv.NewClient(&kv.Options{
 		Addr: ":6379",
 	})
-	if err := kvotel.InstrumentTracing(rdb); err != nil {
+	if err := o11y.InstrumentTracing(rdb); err != nil {
 		panic(err)
 	}
-	if err := kvotel.InstrumentMetrics(rdb); err != nil {
+	if err := o11y.InstrumentMetrics(rdb); err != nil {
 		panic(err)
 	}
 

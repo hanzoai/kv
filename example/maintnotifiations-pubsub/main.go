@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"hanzo.ai/kv/v10"
-	"hanzo.ai/kv/v10/logging"
-	"hanzo.ai/kv/v10/maintnotifications"
+	"hanzo.ai/kv"
+	"hanzo.ai/kv/logging"
+	"hanzo.ai/kv/maintnotifications"
 )
 
 var ctx = context.Background()

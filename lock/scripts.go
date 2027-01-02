@@ -1,6 +1,6 @@
 package redsync
 
-import "hanzo.ai/kv/v10/lock/kv"
+import "hanzo.ai/kv/lock/kv"
 
 var deleteScript = kv.NewScript(1, `
 	local val = redis.call("GET", KEYS[1])

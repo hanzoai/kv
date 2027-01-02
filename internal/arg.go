@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"time"
 
-	"hanzo.ai/kv/v10/internal/util"
+	"hanzo.ai/kv/internal/util"
 )
 
 func AppendArg(b []byte, v interface{}) []byte {

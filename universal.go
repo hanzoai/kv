@@ -6,8 +6,8 @@ import (
 	"net"
 	"time"
 
-	"hanzo.ai/kv/v10/auth"
-	"hanzo.ai/kv/v10/maintnotifications"
+	"hanzo.ai/kv/auth"
+	"hanzo.ai/kv/maintnotifications"
 )
 
 // UniversalOptions information is required by UniversalClient to establish

@@ -10,7 +10,7 @@ import (
 	. "github.com/bsm/ginkgo/v2"
 	. "github.com/bsm/gomega"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 // This test is for manual use and is not part of the CI of Go-KV.

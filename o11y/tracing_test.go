@@ -1,4 +1,4 @@
-package kvotel
+package o11y
 
 import (
 	"context"
@@ -16,7 +16,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 type providerFunc func(name string, opts ...trace.TracerOption) trace.TracerProvider
@@ -374,7 +374,7 @@ func TestTracingHook_DialHook(t *testing.T) {
 			assertEqual(t, instrumName, spanData.InstrumentationLibrary.Name)
 			assertEqual(t, "kv.dial", spanData.Name)
 			assertEqual(t, trace.SpanKindClient, spanData.SpanKind)
-			assertAttributeContains(t, spanData.Attributes, semconv.DBSystemKV)
+			assertAttributeContains(t, spanData.Attributes, semconv.DBSystemKey.String("kv"))
 			assertAttributeContains(t, spanData.Attributes, semconv.DBConnectionStringKey.String("kv://localhost:6379"))
 
 			if tt.errTest == nil {
@@ -424,7 +424,7 @@ func TestTracingHook_ProcessHook(t *testing.T) {
 			assertEqual(t, instrumName, spanData.InstrumentationLibrary.Name)
 			assertEqual(t, "ping", spanData.Name)
 			assertEqual(t, trace.SpanKindClient, spanData.SpanKind)
-			assertAttributeContains(t, spanData.Attributes, semconv.DBSystemKV)
+			assertAttributeContains(t, spanData.Attributes, semconv.DBSystemKey.String("kv"))
 			assertAttributeContains(t, spanData.Attributes, semconv.DBConnectionStringKey.String("kv://localhost:6379"))
 			assertAttributeContains(t, spanData.Attributes, semconv.DBStatementKey.String("ping"))
 
@@ -478,7 +478,7 @@ func TestTracingHook_ProcessPipelineHook(t *testing.T) {
 			assertEqual(t, instrumName, spanData.InstrumentationLibrary.Name)
 			assertEqual(t, "kv.pipeline ping", spanData.Name)
 			assertEqual(t, trace.SpanKindClient, spanData.SpanKind)
-			assertAttributeContains(t, spanData.Attributes, semconv.DBSystemKV)
+			assertAttributeContains(t, spanData.Attributes, semconv.DBSystemKey.String("kv"))
 			assertAttributeContains(t, spanData.Attributes, semconv.DBConnectionStringKey.String("kv://localhost:6379"))
 			assertAttributeContains(t, spanData.Attributes, semconv.DBStatementKey.String("ping\nping"))
 

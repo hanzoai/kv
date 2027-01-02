@@ -1,14 +1,14 @@
-package kvotel
+package o11y
 
 import (
 	"strings"
 
-	"hanzo.ai/kv/v10"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	semconv "go.opentelemetry.io/otel/semconv/v1.24.0"
 	"go.opentelemetry.io/otel/trace"
+	"hanzo.ai/kv"
 )
 
 type config struct {

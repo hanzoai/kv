@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/kv/v10/internal/proto"
+	"hanzo.ai/kv/internal/proto"
 )
 
 // TestConn_UsedAtUpdatedOnRead verifies that usedAt is updated when reading from connection

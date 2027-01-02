@@ -1,11 +1,11 @@
-module hanzo.ai/kv/extra/kvprometheus/v10
+module hanzo.ai/kv/metrics
 
 go 1.27.5
 
-replace hanzo.ai/kv/v10 => ../..
+replace hanzo.ai/kv => ..
 
 require (
-	hanzo.ai/kv/v10 v10.0.0
+	hanzo.ai/kv v1.0.0
 	github.com/prometheus/client_golang v1.14.0
 )
 
@@ -22,9 +22,4 @@ require (
 	golang.org/x/sys v0.4.0 // indirect
 	google.golang.org/protobuf v1.33.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
-)
-
-retract (
-	v9.7.2 // This version was accidentally released. Please use version 9.7.3 instead.
-	v9.5.3 // This version was accidentally released. Please use version 9.6.0 instead.
 )

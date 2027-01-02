@@ -3,8 +3,8 @@ package kv
 import (
 	"context"
 
-	"hanzo.ai/kv/v10/internal/pool"
-	"hanzo.ai/kv/v10/internal/proto"
+	"hanzo.ai/kv/internal/pool"
+	"hanzo.ai/kv/internal/proto"
 )
 
 // TxFailedErr transaction kv failed.

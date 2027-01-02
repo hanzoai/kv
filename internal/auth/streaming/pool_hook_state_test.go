@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/kv/v10/internal/pool"
+	"hanzo.ai/kv/internal/pool"
 )
 
 // TestReAuthOnlyWhenIdle verifies that re-authentication only happens when

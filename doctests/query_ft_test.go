@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"sort"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 func ExampleClient_query_ft() {

@@ -1,4 +1,4 @@
-package kvotel
+package o11y
 
 import (
 	"context"
@@ -12,7 +12,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 type metricsState struct {
@@ -79,7 +79,7 @@ func InstrumentMetrics(rdb kv.UniversalClient, opts ...MetricsOption) error {
 		})
 		return nil
 	default:
-		return fmt.Errorf("kvotel: %T not supported", rdb)
+		return fmt.Errorf("o11y: %T not supported", rdb)
 	}
 }
 

@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 func main() {

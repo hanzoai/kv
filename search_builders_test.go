@@ -6,7 +6,7 @@ import (
 
 	. "github.com/bsm/ginkgo/v2"
 	. "github.com/bsm/gomega"
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 var _ = Describe("RediSearch Builders", Label("search", "builders"), func() {

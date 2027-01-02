@@ -10,9 +10,13 @@ Matches `zapdb`'s multi-language SDK layout while preserving the root Go module 
 
 ```text
 hanzoai/kv/
-├── go.mod                 # Go module: hanzo.ai/kv/v10 (package kv, v9.23.x)
+├── go.mod                 # Go module: hanzo.ai/kv (package kv, v1.0.0)
 ├── zap_transport.go       # Native Go Pure-PQ mTLS 1.3 binary ZAP 302 transport
-├── extra/                 # Companion Go modules (kvotel, kvcmd, kvprometheus, kvcensus)
+├── mock/                  # In-process test mock (`hanzo.ai/kv/mock`)
+├── lock/                  # Distributed mutex (`hanzo.ai/kv/lock`, `hanzo.ai/kv/lock/kv/kvgo`)
+├── cmd/                   # Command formatting helpers (`hanzo.ai/kv/cmd`)
+├── o11y/                  # Observability sub-module (`hanzo.ai/kv/o11y`)
+├── metrics/               # Pool metrics collector sub-module (`hanzo.ai/kv/metrics`)
 ├── rust/                  # Native Rust client crate (`hanzo-kv`)
 │   ├── Cargo.toml
 │   └── src/
@@ -39,9 +43,9 @@ hanzoai/kv/
 | `ZAP_TLS_DIR` | `/etc/hanzo/pq-zap-tls` | Directory containing `{ca.crt, tls.crt, tls.key}` (`ML-DSA-65/87`) |
 | `ZAP_TLS_SERVER_NAME` | `hanzo-pq-zap.internal` | Expected server TLS SNI |
 
-## Go (`hanzo.ai/kv/v10`)
+## Go (`hanzo.ai/kv`)
 
-The Go module path remains `hanzo.ai/kv/v10` (`package kv`) to preserve zero-churn compatibility for live Go services (a `hanzo.ai/kv` vanity alias can be layered separately without breaking existing `go.mod` graphs).
+The canonical Go module path is `hanzo.ai/kv` (`package kv`, `v1.0.0`+) with built-in `hanzo.ai/kv/mock`, `hanzo.ai/kv/lock`, `hanzo.ai/kv/cmd`, and companion `hanzo.ai/kv/o11y` and `hanzo.ai/kv/metrics` sub-modules.
 
 ```go
 package main
@@ -50,7 +54,7 @@ import (
     "context"
     "fmt"
 
-    "hanzo.ai/kv/v10"
+    "hanzo.ai/kv"
 )
 
 func main() {

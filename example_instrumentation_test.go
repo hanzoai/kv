@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"net"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 type kvHook struct{}

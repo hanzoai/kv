@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/kv/v10/internal/pool"
+	"hanzo.ai/kv/internal/pool"
 )
 
 // mockNetConn implements net.Conn for testing

@@ -3,7 +3,7 @@ package maintnotifications
 import (
 	"errors"
 
-	"hanzo.ai/kv/v10/internal/maintnotifications/logs"
+	"hanzo.ai/kv/internal/maintnotifications/logs"
 )
 
 // Configuration errors

@@ -4,7 +4,7 @@ import (
 	"context"
 	"strings"
 
-	"hanzo.ai/kv/v10/internal/routing"
+	"hanzo.ai/kv/internal/routing"
 )
 
 type (

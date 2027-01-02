@@ -6,7 +6,7 @@ import (
 	"context"
 	"fmt"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 func ExampleClient_Set_and_get() {

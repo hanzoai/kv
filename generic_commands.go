@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"hanzo.ai/kv/v10/internal/hashtag"
+	"hanzo.ai/kv/internal/hashtag"
 )
 
 type GenericCmdable interface {

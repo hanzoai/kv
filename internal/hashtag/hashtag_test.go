@@ -6,7 +6,7 @@ import (
 	. "github.com/bsm/ginkgo/v2"
 	. "github.com/bsm/gomega"
 
-	"hanzo.ai/kv/v10/internal/rand"
+	"hanzo.ai/kv/internal/rand"
 )
 
 func TestGinkgoSuite(t *testing.T) {

@@ -5,8 +5,8 @@ import (
 	"sync"
 	"time"
 
-	"hanzo.ai/kv/v10/internal"
-	"hanzo.ai/kv/v10/internal/pool"
+	"hanzo.ai/kv/internal"
+	"hanzo.ai/kv/internal/pool"
 )
 
 // ReAuthPoolHook is a pool hook that manages background re-authentication of connections

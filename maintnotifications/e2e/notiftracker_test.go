@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/kv/v10"
-	"hanzo.ai/kv/v10/internal/pool"
-	"hanzo.ai/kv/v10/maintnotifications"
-	"hanzo.ai/kv/v10/push"
+	"hanzo.ai/kv"
+	"hanzo.ai/kv/internal/pool"
+	"hanzo.ai/kv/maintnotifications"
+	"hanzo.ai/kv/push"
 )
 
 // DiagnosticsEvent represents a notification event

@@ -5,7 +5,7 @@ import (
 
 	"github.com/davecgh/go-spew/spew"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 type Model struct {

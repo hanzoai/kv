@@ -7,7 +7,7 @@ import (
 	"time"
 	"unsafe"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 type baseMock interface {

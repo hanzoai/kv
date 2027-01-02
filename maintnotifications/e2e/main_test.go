@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/kv/v10"
-	"hanzo.ai/kv/v10/logging"
+	"hanzo.ai/kv"
+	"hanzo.ai/kv/logging"
 )
 
 // Global log collector

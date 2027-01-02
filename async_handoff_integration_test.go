@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/kv/v10/internal/pool"
-	"hanzo.ai/kv/v10/logging"
-	"hanzo.ai/kv/v10/maintnotifications"
+	"hanzo.ai/kv/internal/pool"
+	"hanzo.ai/kv/logging"
+	"hanzo.ai/kv/maintnotifications"
 )
 
 // mockNetConn implements net.Conn for testing

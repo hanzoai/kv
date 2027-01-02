@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"sort"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 // STEP_END

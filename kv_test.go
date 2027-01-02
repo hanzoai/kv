@@ -12,8 +12,8 @@ import (
 
 	. "github.com/bsm/ginkgo/v2"
 	. "github.com/bsm/gomega"
-	"hanzo.ai/kv/v10"
-	"hanzo.ai/kv/v10/auth"
+	"hanzo.ai/kv"
+	"hanzo.ai/kv/auth"
 )
 
 type kvHookError struct{}

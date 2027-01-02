@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 func ExampleClient_query_em() {

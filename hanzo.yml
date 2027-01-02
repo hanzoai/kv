@@ -6,5 +6,6 @@ test:
     run: |
       set -euo pipefail
       export GOWORK=off
-      go vet .
+      go vet . ./mock/... ./lock/... ./cmd/...
+      go test -p 2 -race -count=1 ./mock/... ./lock/... ./cmd/...
       go test -p 2 -race -count=1 -run 'TestZap|TestParseURL' .

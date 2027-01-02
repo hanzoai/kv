@@ -3,8 +3,8 @@ package push
 import (
 	"context"
 
-	"hanzo.ai/kv/v10/internal"
-	"hanzo.ai/kv/v10/internal/proto"
+	"hanzo.ai/kv/internal"
+	"hanzo.ai/kv/internal/proto"
 )
 
 // NotificationProcessor defines the interface for push notification processors.

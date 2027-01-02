@@ -2,11 +2,11 @@ module hanzo.ai/kv/example/scan-struct
 
 go 1.27.5
 
-replace hanzo.ai/kv/v10 => ../..
+replace hanzo.ai/kv => ../..
 
 require (
 	github.com/davecgh/go-spew v1.1.1
-	hanzo.ai/kv/v10 v10.0.0
+	hanzo.ai/kv v1.0.0
 )
 
 require (

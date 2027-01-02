@@ -7,7 +7,7 @@ import (
 	"errors"
 	"time"
 
-	"hanzo.ai/kv/v10/lock/kv"
+	"hanzo.ai/kv/lock/kv"
 )
 
 // A DelayFunc is used to decide the amount of time to wait between retries.

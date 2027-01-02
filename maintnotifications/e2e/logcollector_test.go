@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	logs2 "hanzo.ai/kv/v10/internal/maintnotifications/logs"
+	logs2 "hanzo.ai/kv/internal/maintnotifications/logs"
 )
 
 // logs is a slice of strings that provides additional functionality

@@ -8,7 +8,7 @@ import (
 	"math"
 	"sort"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 // HIDE_END

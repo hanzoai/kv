@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"time"
 
-	"hanzo.ai/kv/v10/internal"
-	"hanzo.ai/kv/v10/internal/maintnotifications/logs"
-	"hanzo.ai/kv/v10/internal/pool"
-	"hanzo.ai/kv/v10/push"
+	"hanzo.ai/kv/internal"
+	"hanzo.ai/kv/internal/maintnotifications/logs"
+	"hanzo.ai/kv/internal/pool"
+	"hanzo.ai/kv/push"
 )
 
 // NotificationHandler handles push notifications for the simplified manager.

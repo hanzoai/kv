@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(hanzo_kv VERSION 9.23.2 LANGUAGES C CXX)
+project(hanzo_kv VERSION 1.0.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 

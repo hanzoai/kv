@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/kv/v10/internal"
-	logs2 "hanzo.ai/kv/v10/internal/maintnotifications/logs"
-	"hanzo.ai/kv/v10/logging"
-	"hanzo.ai/kv/v10/maintnotifications"
+	"hanzo.ai/kv/internal"
+	logs2 "hanzo.ai/kv/internal/maintnotifications/logs"
+	"hanzo.ai/kv/logging"
+	"hanzo.ai/kv/maintnotifications"
 )
 
 // TestEndpointTypesPushNotifications tests push notifications with different endpoint types

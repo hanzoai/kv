@@ -1,4 +1,4 @@
-package kvotel
+package o11y
 
 import (
 	"reflect"

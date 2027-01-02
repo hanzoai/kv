@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"hanzo.ai/kv/v10/internal"
-	"hanzo.ai/kv/v10/internal/maintnotifications/logs"
+	"hanzo.ai/kv/internal"
+	"hanzo.ai/kv/internal/maintnotifications/logs"
 )
 
 // Mode represents the maintenance notifications mode

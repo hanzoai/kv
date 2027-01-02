@@ -9,11 +9,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"hanzo.ai/kv/v10/internal"
-	"hanzo.ai/kv/v10/internal/interfaces"
-	"hanzo.ai/kv/v10/internal/maintnotifications/logs"
-	"hanzo.ai/kv/v10/internal/pool"
-	"hanzo.ai/kv/v10/push"
+	"hanzo.ai/kv/internal"
+	"hanzo.ai/kv/internal/interfaces"
+	"hanzo.ai/kv/internal/maintnotifications/logs"
+	"hanzo.ai/kv/internal/pool"
+	"hanzo.ai/kv/push"
 )
 
 // Push notification type constants for maintenance
