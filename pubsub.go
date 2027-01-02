@@ -667,6 +667,7 @@ func (c *channel) initHealthCheck() {
 
 	go func() {
 		timer := time.NewTimer(time.Minute)
+		defer timer.Stop()
 		timer.Stop()
 
 		for {
@@ -674,7 +675,10 @@ func (c *channel) initHealthCheck() {
 			select {
 			case <-c.ping:
 				if !timer.Stop() {
-					<-timer.C
+					select {
+					case <-timer.C:
+					default:
+					}
 				}
 			case <-timer.C:
 				if pingErr := c.pubSub.Ping(ctx); pingErr != nil {
@@ -696,6 +700,7 @@ func (c *channel) initMsgChan() {
 
 	go func() {
 		timer := time.NewTimer(time.Minute)
+		defer timer.Stop()
 		timer.Stop()
 
 		var errCount int
@@ -731,7 +736,10 @@ func (c *channel) initMsgChan() {
 				select {
 				case c.msgCh <- msg:
 					if !timer.Stop() {
-						<-timer.C
+						select {
+						case <-timer.C:
+						default:
+						}
 					}
 				case <-timer.C:
 					internal.Logger.Printf(
@@ -752,6 +760,7 @@ func (c *channel) initAllChan() {
 
 	go func() {
 		timer := time.NewTimer(time.Minute)
+		defer timer.Stop()
 		timer.Stop()
 
 		var errCount int
@@ -785,7 +794,10 @@ func (c *channel) initAllChan() {
 				select {
 				case c.allCh <- msg:
 					if !timer.Stop() {
-						<-timer.C
+						select {
+						case <-timer.C:
+						default:
+						}
 					}
 				case <-timer.C:
 					internal.Logger.Printf(

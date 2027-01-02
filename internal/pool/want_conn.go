@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 )
 
 type wantConn struct {
@@ -63,8 +64,10 @@ type wantConnResult struct {
 }
 
 type wantConnQueue struct {
-	mu    sync.RWMutex
+	mu    sync.Mutex
 	items []*wantConn
+	head  int
+	count atomic.Int32
 }
 
 func newWantConnQueue() *wantConnQueue {
@@ -75,19 +78,35 @@ func newWantConnQueue() *wantConnQueue {
 
 func (q *wantConnQueue) enqueue(w *wantConn) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	q.items = append(q.items, w)
+	q.count.Add(1)
+	q.mu.Unlock()
 }
 
 func (q *wantConnQueue) dequeue() (*wantConn, bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
-	if len(q.items) == 0 {
+	if q.count.Load() == 0 {
 		return nil, false
 	}
 
-	item := q.items[0]
-	q.items = q.items[1:]
+	q.mu.Lock()
+	if q.head >= len(q.items) {
+		q.mu.Unlock()
+		return nil, false
+	}
+
+	item := q.items[q.head]
+	q.items[q.head] = nil
+	q.head++
+	q.count.Add(-1)
+	if q.head == len(q.items) {
+		q.items = q.items[:0]
+		q.head = 0
+	} else if q.head > 64 && q.head*2 >= len(q.items) {
+		remaining := copy(q.items, q.items[q.head:])
+		clear(q.items[remaining:])
+		q.items = q.items[:remaining]
+		q.head = 0
+	}
+	q.mu.Unlock()
 	return item, true
 }

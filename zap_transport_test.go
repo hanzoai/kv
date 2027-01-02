@@ -1250,6 +1250,102 @@ func TestZapDirectReplyFastPathParityWithRESP(t *testing.T) {
 			t.Fatalf("SliceCmd[%d]: fast=%#v resp=%#v", i, slA.Val()[i], slB.Val()[i])
 		}
 	}
+
+	// Verify DurationCmd fast-path parity (TTL/PTTL positive, -1, -2, string, null).
+	for _, dVal := range []ZapKVValue{
+		{Kind: ZAPValInt64, Int64: 60},
+		{Kind: ZAPValInt64, Int64: -1},
+		{Kind: ZAPValInt64, Int64: -2},
+		{Kind: ZAPValString, Bytes: []byte("120")},
+		{Kind: ZAPValNull},
+	} {
+		dA, dB := NewDurationCmd(ctx, time.Second, "ttl", "k"), NewDurationCmd(ctx, time.Second, "ttl", "k")
+		errA, errB := applyZAPReplyToCmder(dA, 200, dVal), applyZAPReplyViaRESP(dB, 200, dVal)
+		if (errA == nil) != (errB == nil) || (errA != nil && errA.Error() != errB.Error()) || dA.Val() != dB.Val() {
+			t.Fatalf("DurationCmd mismatch: fast=(%v, %v) resp=(%v, %v)", dA.Val(), errA, dB.Val(), errB)
+		}
+	}
+
+	// Verify MapStringStringCmd fast-path parity (HGETALL).
+	mapVal := ZapKVValue{
+		Kind: ZAPValArray,
+		Array: []ZapKVValue{
+			{Kind: ZAPValString, Bytes: []byte("f1")},
+			{Kind: ZAPValString, Bytes: []byte("v1")},
+			{Kind: ZAPValString, Bytes: []byte("f2")},
+			{Kind: ZAPValInt64, Int64: 42},
+		},
+	}
+	mA, mB := NewMapStringStringCmd(ctx, "hgetall", "h"), NewMapStringStringCmd(ctx, "hgetall", "h")
+	if errA, errB := applyZAPReplyToCmder(mA, 200, mapVal), applyZAPReplyViaRESP(mB, 200, mapVal); errA != nil || errB != nil || len(mA.Val()) != len(mB.Val()) {
+		t.Fatalf("MapStringStringCmd mismatch: fast=(%v, %v) resp=(%v, %v)", mA.Val(), errA, mB.Val(), errB)
+	}
+	for k, v := range mA.Val() {
+		if mB.Val()[k] != v {
+			t.Fatalf("MapStringStringCmd[%q]: fast=%q resp=%q", k, v, mB.Val()[k])
+		}
+	}
+
+	// Verify ScanCmd fast-path parity (SCAN).
+	scanVal := ZapKVValue{
+		Kind: ZAPValArray,
+		Array: []ZapKVValue{
+			{Kind: ZAPValString, Bytes: []byte("17")},
+			{Kind: ZAPValArray, Array: []ZapKVValue{
+				{Kind: ZAPValString, Bytes: []byte("k1")},
+				{Kind: ZAPValString, Bytes: []byte("k2")},
+			}},
+		},
+	}
+	scA, scB := NewScanCmd(ctx, nil, "scan", 0), NewScanCmd(ctx, nil, "scan", 0)
+	if errA, errB := applyZAPReplyToCmder(scA, 200, scanVal), applyZAPReplyViaRESP(scB, 200, scanVal); errA != nil || errB != nil {
+		t.Fatalf("ScanCmd err mismatch: fast=%v resp=%v", errA, errB)
+	}
+	keysA, curA := scA.Val()
+	keysB, curB := scB.Val()
+	if curA != curB || len(keysA) != len(keysB) || keysA[0] != keysB[0] || keysA[1] != keysB[1] {
+		t.Fatalf("ScanCmd val mismatch: fast=(%v,%d) resp=(%v,%d)", keysA, curA, keysB, curB)
+	}
+
+	// Verify IntSliceCmd, BoolSliceCmd, FloatSliceCmd, and generic Cmd fast-path parity.
+	intArr := ZapKVValue{Kind: ZAPValArray, Array: []ZapKVValue{{Kind: ZAPValInt64, Int64: 1}, {Kind: ZAPValString, Bytes: []byte("-5")}}}
+	isA, isB := NewIntSliceCmd(ctx, "bitfield", "k"), NewIntSliceCmd(ctx, "bitfield", "k")
+	if errA, errB := applyZAPReplyToCmder(isA, 200, intArr), applyZAPReplyViaRESP(isB, 200, intArr); errA != nil || errB != nil || len(isA.Val()) != len(isB.Val()) || isA.Val()[0] != isB.Val()[0] || isA.Val()[1] != isB.Val()[1] {
+		t.Fatalf("IntSliceCmd mismatch: fast=(%v,%v) resp=(%v,%v)", isA.Val(), errA, isB.Val(), errB)
+	}
+
+	boolArr := ZapKVValue{Kind: ZAPValArray, Array: []ZapKVValue{{Kind: ZAPValBool, Bool: true}, {Kind: ZAPValInt64, Int64: 0}, {Kind: ZAPValString, Bytes: []byte("OK")}}}
+	bsA, bsB := NewBoolSliceCmd(ctx, "smismember", "k"), NewBoolSliceCmd(ctx, "smismember", "k")
+	if errA, errB := applyZAPReplyToCmder(bsA, 200, boolArr), applyZAPReplyViaRESP(bsB, 200, boolArr); errA != nil || errB != nil || len(bsA.Val()) != len(bsB.Val()) {
+		t.Fatalf("BoolSliceCmd mismatch: fast=(%v,%v) resp=(%v,%v)", bsA.Val(), errA, bsB.Val(), errB)
+	}
+	for i := range bsA.Val() {
+		if bsA.Val()[i] != bsB.Val()[i] {
+			t.Fatalf("BoolSliceCmd[%d]: fast=%v resp=%v", i, bsA.Val()[i], bsB.Val()[i])
+		}
+	}
+
+	floatArr := ZapKVValue{Kind: ZAPValArray, Array: []ZapKVValue{{Kind: ZAPValDouble, Double: 1.5}, {Kind: ZAPValNull}, {Kind: ZAPValString, Bytes: []byte("2.25")}}}
+	fsA, fsB := NewFloatSliceCmd(ctx, "zmscore", "k"), NewFloatSliceCmd(ctx, "zmscore", "k")
+	if errA, errB := applyZAPReplyToCmder(fsA, 200, floatArr), applyZAPReplyViaRESP(fsB, 200, floatArr); errA != nil || errB != nil || len(fsA.Val()) != len(fsB.Val()) {
+		t.Fatalf("FloatSliceCmd mismatch: fast=(%v,%v) resp=(%v,%v)", fsA.Val(), errA, fsB.Val(), errB)
+	}
+	for i := range fsA.Val() {
+		if fsA.Val()[i] != fsB.Val()[i] {
+			t.Fatalf("FloatSliceCmd[%d]: fast=%v resp=%v", i, fsA.Val()[i], fsB.Val()[i])
+		}
+	}
+
+	for _, tc := range vals {
+		t.Run("Cmd_"+tc.name, func(t *testing.T) {
+			a, b := NewCmd(ctx, "do", "k"), NewCmd(ctx, "do", "k")
+			errA := applyZAPReplyToCmder(a, tc.status, tc.val)
+			errB := applyZAPReplyViaRESP(b, tc.status, tc.val)
+			if (errA == nil) != (errB == nil) || (errA != nil && errA.Error() != errB.Error()) || a.Val() != b.Val() {
+				t.Fatalf("Cmd mismatch: fast=(%#v, %v) resp=(%#v, %v)", a.Val(), errA, b.Val(), errB)
+			}
+		})
+	}
 }
 
 func BenchmarkZapKVHotPathEncodeAndApply(b *testing.B) {

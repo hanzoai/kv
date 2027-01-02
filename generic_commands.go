@@ -357,7 +357,9 @@ func (c cmdable) Copy(ctx context.Context, sourceKey, destKey string, db int, re
 //------------------------------------------------------------------------------
 
 func (c cmdable) Scan(ctx context.Context, cursor uint64, match string, count int64) *ScanCmd {
-	args := []interface{}{"scan", cursor}
+	args := make([]interface{}, 2, 6)
+	args[0] = "scan"
+	args[1] = cursor
 	if match != "" {
 		args = append(args, "match", match)
 	}
@@ -373,7 +375,9 @@ func (c cmdable) Scan(ctx context.Context, cursor uint64, match string, count in
 }
 
 func (c cmdable) ScanType(ctx context.Context, cursor uint64, match string, count int64, keyType string) *ScanCmd {
-	args := []interface{}{"scan", cursor}
+	args := make([]interface{}, 2, 8)
+	args[0] = "scan"
+	args[1] = cursor
 	if match != "" {
 		args = append(args, "match", match)
 	}

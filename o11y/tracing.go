@@ -113,25 +113,31 @@ func (th *tracingHook) ProcessHook(hook kv.ProcessHook) kv.ProcessHook {
 			return hook(ctx, cmd)
 		}
 
-		attrs := make([]attribute.KeyValue, 0, 8)
-		if th.conf.callerEnabled {
-			fn, file, line := funcFileLine("hanzo.ai/kv")
-			attrs = append(attrs,
-				semconv.CodeFunction(fn),
-				semconv.CodeFilepath(file),
-				semconv.CodeLineNumber(line),
-			)
+		var span trace.Span
+		if !th.conf.callerEnabled && !th.conf.dbStmtEnabled {
+			ctx, span = th.conf.tracer.Start(ctx, cmd.FullName(), th.spanOpts...)
+		} else {
+			var attrBuf [4]attribute.KeyValue
+			attrs := attrBuf[:0]
+			if th.conf.callerEnabled {
+				fn, file, line := funcFileLine("hanzo.ai/kv")
+				attrs = append(attrs,
+					semconv.CodeFunction(fn),
+					semconv.CodeFilepath(file),
+					semconv.CodeLineNumber(line),
+				)
+			}
+
+			if th.conf.dbStmtEnabled {
+				cmdString := kvcmd.CmdString(cmd)
+				attrs = append(attrs, semconv.DBStatement(cmdString))
+			}
+
+			var optBuf [3]trace.SpanStartOption
+			n := copy(optBuf[:], th.spanOpts)
+			optBuf[n] = trace.WithAttributes(attrs...)
+			ctx, span = th.conf.tracer.Start(ctx, cmd.FullName(), optBuf[:n+1]...)
 		}
-
-		if th.conf.dbStmtEnabled {
-			cmdString := kvcmd.CmdString(cmd)
-			attrs = append(attrs, semconv.DBStatement(cmdString))
-		}
-
-		opts := th.spanOpts
-		opts = append(opts, trace.WithAttributes(attrs...))
-
-		ctx, span := th.conf.tracer.Start(ctx, cmd.FullName(), opts...)
 		defer span.End()
 
 		if err := hook(ctx, cmd); err != nil {
@@ -151,7 +157,8 @@ func (th *tracingHook) ProcessPipelineHook(
 			return hook(ctx, cmds)
 		}
 
-		attrs := make([]attribute.KeyValue, 0, 8)
+		var attrBuf [5]attribute.KeyValue
+		attrs := attrBuf[:0]
 		attrs = append(attrs,
 			attribute.Int("db.kv.num_cmd", len(cmds)),
 		)
@@ -165,15 +172,20 @@ func (th *tracingHook) ProcessPipelineHook(
 			)
 		}
 
-		summary, cmdsString := kvcmd.CmdsString(cmds)
+		var summary string
 		if th.conf.dbStmtEnabled {
+			var cmdsString string
+			summary, cmdsString = kvcmd.CmdsString(cmds)
 			attrs = append(attrs, semconv.DBStatement(cmdsString))
+		} else {
+			summary = pipelineSummary(cmds)
 		}
 
-		opts := th.spanOpts
-		opts = append(opts, trace.WithAttributes(attrs...))
+		var optBuf [3]trace.SpanStartOption
+		n := copy(optBuf[:], th.spanOpts)
+		optBuf[n] = trace.WithAttributes(attrs...)
 
-		ctx, span := th.conf.tracer.Start(ctx, "kv.pipeline "+summary, opts...)
+		ctx, span := th.conf.tracer.Start(ctx, "kv.pipeline "+summary, optBuf[:n+1]...)
 		defer span.End()
 
 		if err := hook(ctx, cmds); err != nil {
@@ -182,6 +194,30 @@ func (th *tracingHook) ProcessPipelineHook(
 		}
 		return nil
 	}
+}
+
+func pipelineSummary(cmds []kv.Cmder) string {
+	const numNameLimit = 10
+	var unqBuf [numNameLimit]string
+	unq := unqBuf[:0]
+
+	for _, cmd := range cmds {
+		if len(unq) >= numNameLimit {
+			break
+		}
+		name := cmd.FullName()
+		dup := false
+		for _, prev := range unq {
+			if prev == name {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			unq = append(unq, name)
+		}
+	}
+	return strings.Join(unq, " ")
 }
 
 func recordError(span trace.Span, err error) {

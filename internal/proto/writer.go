@@ -34,12 +34,13 @@ func NewWriter(wr writer) *Writer {
 	}
 }
 
-func (w *Writer) WriteArgs(args []interface{}) error {
-	if err := w.WriteByte(RespArray); err != nil {
-		return err
-	}
+var crlfBytes = []byte{'\r', '\n'}
 
-	if err := w.writeLen(len(args)); err != nil {
+func (w *Writer) WriteArgs(args []interface{}) error {
+	w.lenBuf = append(w.lenBuf[:0], RespArray)
+	w.lenBuf = strconv.AppendUint(w.lenBuf, uint64(len(args)), 10)
+	w.lenBuf = append(w.lenBuf, '\r', '\n')
+	if _, err := w.Write(w.lenBuf); err != nil {
 		return err
 	}
 
@@ -50,13 +51,6 @@ func (w *Writer) WriteArgs(args []interface{}) error {
 	}
 
 	return nil
-}
-
-func (w *Writer) writeLen(n int) error {
-	w.lenBuf = strconv.AppendUint(w.lenBuf[:0], uint64(n), 10)
-	w.lenBuf = append(w.lenBuf, '\r', '\n')
-	_, err := w.Write(w.lenBuf)
-	return err
 }
 
 func (w *Writer) WriteArg(v interface{}) error {
@@ -200,11 +194,17 @@ func (w *Writer) WriteArg(v interface{}) error {
 }
 
 func (w *Writer) bytes(b []byte) error {
-	if err := w.WriteByte(RespString); err != nil {
+	w.lenBuf = append(w.lenBuf[:0], RespString)
+	w.lenBuf = strconv.AppendUint(w.lenBuf, uint64(len(b)), 10)
+	w.lenBuf = append(w.lenBuf, '\r', '\n')
+	if len(b) <= 32 {
+		w.lenBuf = append(w.lenBuf, b...)
+		w.lenBuf = append(w.lenBuf, '\r', '\n')
+		_, err := w.Write(w.lenBuf)
 		return err
 	}
 
-	if err := w.writeLen(len(b)); err != nil {
+	if _, err := w.Write(w.lenBuf); err != nil {
 		return err
 	}
 
@@ -212,7 +212,8 @@ func (w *Writer) bytes(b []byte) error {
 		return err
 	}
 
-	return w.crlf()
+	_, err := w.Write(crlfBytes)
+	return err
 }
 
 func (w *Writer) string(s string) error {
@@ -232,11 +233,4 @@ func (w *Writer) int(n int64) error {
 func (w *Writer) float(f float64) error {
 	w.numBuf = strconv.AppendFloat(w.numBuf[:0], f, 'f', -1, 64)
 	return w.bytes(w.numBuf)
-}
-
-func (w *Writer) crlf() error {
-	if err := w.WriteByte('\r'); err != nil {
-		return err
-	}
-	return w.WriteByte('\n')
 }

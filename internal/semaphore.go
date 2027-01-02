@@ -76,12 +76,18 @@ func (s *FastSemaphore) Acquire(ctx context.Context, timeout time.Duration, time
 	select {
 	case <-s.tokens:
 		if !timer.Stop() {
-			<-timer.C
+			select {
+			case <-timer.C:
+			default:
+			}
 		}
 		return nil
 	case <-ctx.Done():
 		if !timer.Stop() {
-			<-timer.C
+			select {
+			case <-timer.C:
+			default:
+			}
 		}
 		return ctx.Err()
 	case <-timer.C:
@@ -158,12 +164,18 @@ func (s *FIFOSemaphore) Acquire(ctx context.Context, timeout time.Duration, time
 	select {
 	case <-s.tokens:
 		if !timer.Stop() {
-			<-timer.C
+			select {
+			case <-timer.C:
+			default:
+			}
 		}
 		return nil
 	case <-ctx.Done():
 		if !timer.Stop() {
-			<-timer.C
+			select {
+			case <-timer.C:
+			default:
+			}
 		}
 		return ctx.Err()
 	case <-timer.C:

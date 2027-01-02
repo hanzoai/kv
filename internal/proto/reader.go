@@ -54,6 +54,29 @@ func ParseErrorReply(line []byte) error {
 	return parseTypedKVError(msg)
 }
 
+// ParseErrorMessage parses a KV error message without an intermediate byte slice copy.
+func ParseErrorMessage(msg string) error {
+	return parseTypedKVError(msg)
+}
+
+func internStatusBytes(b []byte) string {
+	switch len(b) {
+	case 2:
+		if b[0] == 'O' && b[1] == 'K' {
+			return "OK"
+		}
+	case 4:
+		if string(b) == "PONG" {
+			return "PONG"
+		}
+	case 6:
+		if string(b) == "QUEUED" {
+			return "QUEUED"
+		}
+	}
+	return string(b)
+}
+
 //------------------------------------------------------------------------------
 
 type Reader struct {
@@ -255,7 +278,7 @@ func (r *Reader) ReadReply() (interface{}, error) {
 
 	switch line[0] {
 	case RespStatus:
-		return string(line[1:]), nil
+		return internStatusBytes(line[1:]), nil
 	case RespInt:
 		return util.ParseInt(line[1:], 10, 64)
 	case RespFloat:
@@ -279,8 +302,8 @@ func (r *Reader) ReadReply() (interface{}, error) {
 }
 
 func (r *Reader) readFloat(line []byte) (float64, error) {
-	v := string(line[1:])
-	switch string(line[1:]) {
+	v := util.BytesToString(line[1:])
+	switch v {
 	case "inf":
 		return math.Inf(1), nil
 	case "-inf":
@@ -292,11 +315,13 @@ func (r *Reader) readFloat(line []byte) (float64, error) {
 }
 
 func (r *Reader) readBool(line []byte) (bool, error) {
-	switch string(line[1:]) {
-	case "t":
-		return true, nil
-	case "f":
-		return false, nil
+	if len(line) == 2 {
+		switch line[1] {
+		case 't':
+			return true, nil
+		case 'f':
+			return false, nil
+		}
 	}
 	return false, fmt.Errorf("kv: can't parse bool reply: %q", line)
 }
@@ -313,6 +338,13 @@ func (r *Reader) readStringReply(line []byte) (string, error) {
 	n, err := replyLen(line)
 	if err != nil {
 		return "", err
+	}
+	if n == 0 {
+		var crlf [2]byte
+		if _, err = io.ReadFull(r.rd, crlf[:]); err != nil {
+			return "", err
+		}
+		return "", nil
 	}
 
 	b := make([]byte, n+2)
@@ -403,7 +435,7 @@ func (r *Reader) ReadInt() (int64, error) {
 		if err != nil {
 			return 0, err
 		}
-		return util.ParseInt([]byte(s), 10, 64)
+		return strconv.ParseInt(s, 10, 64)
 	case RespBigInt:
 		b, err := r.readBigInt(line)
 		if err != nil {
@@ -430,7 +462,7 @@ func (r *Reader) ReadUint() (uint64, error) {
 		if err != nil {
 			return 0, err
 		}
-		return util.ParseUint([]byte(s), 10, 64)
+		return strconv.ParseUint(s, 10, 64)
 	case RespBigInt:
 		b, err := r.readBigInt(line)
 		if err != nil {
@@ -453,7 +485,7 @@ func (r *Reader) ReadFloat() (float64, error) {
 	case RespFloat:
 		return r.readFloat(line)
 	case RespStatus:
-		return strconv.ParseFloat(string(line[1:]), 64)
+		return util.ParseFloat(line[1:], 64)
 	case RespString:
 		s, err := r.readStringReply(line)
 		if err != nil {
@@ -471,7 +503,9 @@ func (r *Reader) ReadString() (string, error) {
 	}
 
 	switch line[0] {
-	case RespStatus, RespInt, RespFloat:
+	case RespStatus:
+		return internStatusBytes(line[1:]), nil
+	case RespInt, RespFloat:
 		return string(line[1:]), nil
 	case RespString:
 		return r.readStringReply(line)

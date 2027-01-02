@@ -391,6 +391,12 @@ func (p *ConnPool) dialConn(ctx context.Context, pooled bool) (*Conn, error) {
 	}
 
 	var lastErr error
+	var retryTimer *time.Timer
+	defer func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+	}()
 	shouldLoop := true
 	// when the timeout is reached, we should stop retrying
 	// but keep the lastErr to return to the caller
@@ -400,13 +406,19 @@ func (p *ConnPool) dialConn(ctx context.Context, pooled bool) (*Conn, error) {
 		netConn, err := p.cfg.Dialer(ctx)
 		if err != nil {
 			lastErr = err
-			// Add backoff delay for retry attempts
-			// (not for the first attempt, do at least one)
-			select {
-			case <-ctx.Done():
-				shouldLoop = false
-			case <-time.After(backoffDuration):
-				// Continue with retry
+			if attempt+1 < maxRetries {
+				if retryTimer == nil {
+					retryTimer = time.NewTimer(backoffDuration)
+				} else {
+					retryTimer.Reset(backoffDuration)
+				}
+				// Add backoff delay for retry attempts
+				select {
+				case <-ctx.Done():
+					shouldLoop = false
+				case <-retryTimer.C:
+					// Continue with retry
+				}
 			}
 			continue
 		}
@@ -456,16 +468,15 @@ func (p *ConnPool) tryDial() {
 		ctx, cancel := context.WithTimeout(context.Background(), p.cfg.DialTimeout)
 
 		conn, err := p.cfg.Dialer(ctx)
+		cancel()
 		if err != nil {
 			p.setLastDialError(err)
 			time.Sleep(time.Second)
-			cancel()
 			continue
 		}
 
 		atomic.StoreUint32(&p.dialErrorsNum, 0)
 		_ = conn.Close()
-		cancel()
 		return
 	}
 }
@@ -726,10 +737,12 @@ func (p *ConnPool) popIdle() (*Conn, error) {
 		if p.cfg.PoolFIFO {
 			cn = p.idleConns[0]
 			copy(p.idleConns, p.idleConns[1:])
+			p.idleConns[len(p.idleConns)-1] = nil
 			p.idleConns = p.idleConns[:len(p.idleConns)-1]
 		} else {
 			idx := len(p.idleConns) - 1
 			cn = p.idleConns[idx]
+			p.idleConns[idx] = nil
 			p.idleConns = p.idleConns[:idx]
 		}
 		attempts++
@@ -751,7 +764,9 @@ func (p *ConnPool) popIdle() (*Conn, error) {
 			p.idleConns = append(p.idleConns, cn)
 		} else {
 			// LIFO: put at beginning (will be picked up last since we pop from end)
-			p.idleConns = append([]*Conn{cn}, p.idleConns...)
+			p.idleConns = append(p.idleConns, nil)
+			copy(p.idleConns[1:], p.idleConns)
+			p.idleConns[0] = cn
 		}
 		cn = nil
 	}
@@ -852,7 +867,9 @@ func (p *ConnPool) putConn(ctx context.Context, cn *Conn, freeTurn bool) {
 				p.connsMu.Unlock()
 			} else {
 				p.connsMu.Lock()
-				p.idleConns = append([]*Conn{cn}, p.idleConns...)
+				p.idleConns = append(p.idleConns, nil)
+				copy(p.idleConns[1:], p.idleConns)
+				p.idleConns[0] = cn
 				p.connsMu.Unlock()
 			}
 			p.idleConnsLen.Add(1)
@@ -933,7 +950,9 @@ func (p *ConnPool) removeConn(cn *Conn) {
 		// this can be idle conn
 		for idx, ic := range p.idleConns {
 			if ic == cn {
-				p.idleConns = append(p.idleConns[:idx], p.idleConns[idx+1:]...)
+				copy(p.idleConns[idx:], p.idleConns[idx+1:])
+				p.idleConns[len(p.idleConns)-1] = nil
+				p.idleConns = p.idleConns[:len(p.idleConns)-1]
 				p.idleConnsLen.Add(-1)
 				break
 			}
@@ -955,10 +974,7 @@ func (p *ConnPool) Len() int {
 
 // IdleLen returns number of idle connections.
 func (p *ConnPool) IdleLen() int {
-	p.connsMu.Lock()
-	n := p.idleConnsLen.Load()
-	p.connsMu.Unlock()
-	return int(n)
+	return int(p.idleConnsLen.Load())
 }
 
 // Size returns the maximum pool size (capacity).
@@ -1008,18 +1024,20 @@ func (p *ConnPool) Close() error {
 		return ErrClosed
 	}
 
-	var firstErr error
 	p.connsMu.Lock()
-	for _, cn := range p.conns {
-		if err := p.closeConn(cn); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
+	conns := p.conns
 	p.conns = nil
 	p.poolSize.Store(0)
 	p.idleConns = nil
 	p.idleConnsLen.Store(0)
 	p.connsMu.Unlock()
+
+	var firstErr error
+	for _, cn := range conns {
+		if err := p.closeConn(cn); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 
 	return firstErr
 }

@@ -2,9 +2,19 @@ package kv
 
 import (
 	"context"
-	"fmt"
 	"time"
 )
+
+const digestHexDigits = "0123456789abcdef"
+
+func formatDigestHex(d uint64) string {
+	var buf [16]byte
+	for i := 15; i >= 0; i-- {
+		buf[i] = digestHexDigits[d&0xf]
+		d >>= 4
+	}
+	return string(buf[:])
+}
 
 type StringCmdable interface {
 	Append(ctx context.Context, key, value string) *IntCmd
@@ -89,7 +99,9 @@ type DelExArgs struct {
 // NOTE DelExArgs is still experimental
 // it's signature and behaviour may change
 func (c cmdable) DelExArgs(ctx context.Context, key string, a DelExArgs) *IntCmd {
-	args := []interface{}{"delex", key}
+	args := make([]interface{}, 2, 4)
+	args[0] = "delex"
+	args[1] = key
 
 	if a.Mode != "" {
 		args = append(args, a.Mode)
@@ -102,7 +114,7 @@ func (c cmdable) DelExArgs(ctx context.Context, key string, a DelExArgs) *IntCmd
 			}
 		case "ifdeq", "IFDEQ", "ifdne", "IFDNE":
 			if a.MatchDigest != 0 {
-				args = append(args, fmt.Sprintf("%016x", a.MatchDigest))
+				args = append(args, formatDigestHex(a.MatchDigest))
 			}
 		}
 	}
@@ -376,7 +388,10 @@ type SetArgs struct {
 // It is the alternative to the Set function when you want
 // to have more control over the options.
 func (c cmdable) SetArgs(ctx context.Context, key string, value interface{}, a SetArgs) *StatusCmd {
-	args := []interface{}{"set", key, value}
+	args := make([]interface{}, 3, 8)
+	args[0] = "set"
+	args[1] = key
+	args[2] = value
 
 	if a.KeepTTL {
 		args = append(args, "keepttl")
@@ -404,7 +419,7 @@ func (c cmdable) SetArgs(ctx context.Context, key string, value interface{}, a S
 			}
 		case "ifdeq", "IFDEQ", "ifdne", "IFDNE":
 			if a.MatchDigest != 0 {
-				args = append(args, fmt.Sprintf("%016x", a.MatchDigest))
+				args = append(args, formatDigestHex(a.MatchDigest))
 			}
 		}
 	}
@@ -488,7 +503,10 @@ func (c cmdable) SetXX(ctx context.Context, key string, value interface{}, expir
 // NOTE SetIFEQ is still experimental
 // it's signature and behaviour may change
 func (c cmdable) SetIFEQ(ctx context.Context, key string, value interface{}, matchValue interface{}, expiration time.Duration) *StatusCmd {
-	args := []interface{}{"set", key, value}
+	args := make([]interface{}, 3, 7)
+	args[0] = "set"
+	args[1] = key
+	args[2] = value
 
 	if expiration > 0 {
 		if usePrecise(expiration) {
@@ -518,7 +536,10 @@ func (c cmdable) SetIFEQ(ctx context.Context, key string, value interface{}, mat
 // NOTE SetIFEQGet is still experimental
 // it's signature and behaviour may change
 func (c cmdable) SetIFEQGet(ctx context.Context, key string, value interface{}, matchValue interface{}, expiration time.Duration) *StringCmd {
-	args := []interface{}{"set", key, value}
+	args := make([]interface{}, 3, 8)
+	args[0] = "set"
+	args[1] = key
+	args[2] = value
 
 	if expiration > 0 {
 		if usePrecise(expiration) {
@@ -547,7 +568,10 @@ func (c cmdable) SetIFEQGet(ctx context.Context, key string, value interface{}, 
 // NOTE SetIFNE is still experimental
 // it's signature and behaviour may change
 func (c cmdable) SetIFNE(ctx context.Context, key string, value interface{}, matchValue interface{}, expiration time.Duration) *StatusCmd {
-	args := []interface{}{"set", key, value}
+	args := make([]interface{}, 3, 7)
+	args[0] = "set"
+	args[1] = key
+	args[2] = value
 
 	if expiration > 0 {
 		if usePrecise(expiration) {
@@ -577,7 +601,10 @@ func (c cmdable) SetIFNE(ctx context.Context, key string, value interface{}, mat
 // NOTE SetIFNEGet is still experimental
 // it's signature and behaviour may change
 func (c cmdable) SetIFNEGet(ctx context.Context, key string, value interface{}, matchValue interface{}, expiration time.Duration) *StringCmd {
-	args := []interface{}{"set", key, value}
+	args := make([]interface{}, 3, 8)
+	args[0] = "set"
+	args[1] = key
+	args[2] = value
 
 	if expiration > 0 {
 		if usePrecise(expiration) {
@@ -613,7 +640,10 @@ func (c cmdable) SetIFNEGet(ctx context.Context, key string, value interface{}, 
 // NOTE SetIFNEQ is still experimental
 // it's signature and behaviour may change
 func (c cmdable) SetIFDEQ(ctx context.Context, key string, value interface{}, matchDigest uint64, expiration time.Duration) *StatusCmd {
-	args := []interface{}{"set", key, value}
+	args := make([]interface{}, 3, 7)
+	args[0] = "set"
+	args[1] = key
+	args[2] = value
 
 	if expiration > 0 {
 		if usePrecise(expiration) {
@@ -625,7 +655,7 @@ func (c cmdable) SetIFDEQ(ctx context.Context, key string, value interface{}, ma
 		args = append(args, "keepttl")
 	}
 
-	args = append(args, "ifdeq", fmt.Sprintf("%016x", matchDigest))
+	args = append(args, "ifdeq", formatDigestHex(matchDigest))
 
 	cmd := NewStatusCmd(ctx, args...)
 	_ = c(ctx, cmd)
@@ -650,7 +680,10 @@ func (c cmdable) SetIFDEQ(ctx context.Context, key string, value interface{}, ma
 // NOTE SetIFNEQGet is still experimental
 // it's signature and behaviour may change
 func (c cmdable) SetIFDEQGet(ctx context.Context, key string, value interface{}, matchDigest uint64, expiration time.Duration) *StringCmd {
-	args := []interface{}{"set", key, value}
+	args := make([]interface{}, 3, 8)
+	args[0] = "set"
+	args[1] = key
+	args[2] = value
 
 	if expiration > 0 {
 		if usePrecise(expiration) {
@@ -662,7 +695,7 @@ func (c cmdable) SetIFDEQGet(ctx context.Context, key string, value interface{},
 		args = append(args, "keepttl")
 	}
 
-	args = append(args, "ifdeq", fmt.Sprintf("%016x", matchDigest), "get")
+	args = append(args, "ifdeq", formatDigestHex(matchDigest), "get")
 
 	cmd := NewStringCmd(ctx, args...)
 	_ = c(ctx, cmd)
@@ -686,7 +719,10 @@ func (c cmdable) SetIFDEQGet(ctx context.Context, key string, value interface{},
 // NOTE SetIFDNE is still experimental
 // it's signature and behaviour may change
 func (c cmdable) SetIFDNE(ctx context.Context, key string, value interface{}, matchDigest uint64, expiration time.Duration) *StatusCmd {
-	args := []interface{}{"set", key, value}
+	args := make([]interface{}, 3, 7)
+	args[0] = "set"
+	args[1] = key
+	args[2] = value
 
 	if expiration > 0 {
 		if usePrecise(expiration) {
@@ -698,7 +734,7 @@ func (c cmdable) SetIFDNE(ctx context.Context, key string, value interface{}, ma
 		args = append(args, "keepttl")
 	}
 
-	args = append(args, "ifdne", fmt.Sprintf("%016x", matchDigest))
+	args = append(args, "ifdne", formatDigestHex(matchDigest))
 
 	cmd := NewStatusCmd(ctx, args...)
 	_ = c(ctx, cmd)
@@ -723,7 +759,10 @@ func (c cmdable) SetIFDNE(ctx context.Context, key string, value interface{}, ma
 // NOTE SetIFDNEGet is still experimental
 // it's signature and behaviour may change
 func (c cmdable) SetIFDNEGet(ctx context.Context, key string, value interface{}, matchDigest uint64, expiration time.Duration) *StringCmd {
-	args := []interface{}{"set", key, value}
+	args := make([]interface{}, 3, 8)
+	args[0] = "set"
+	args[1] = key
+	args[2] = value
 
 	if expiration > 0 {
 		if usePrecise(expiration) {
@@ -735,7 +774,7 @@ func (c cmdable) SetIFDNEGet(ctx context.Context, key string, value interface{},
 		args = append(args, "keepttl")
 	}
 
-	args = append(args, "ifdne", fmt.Sprintf("%016x", matchDigest), "get")
+	args = append(args, "ifdne", formatDigestHex(matchDigest), "get")
 
 	cmd := NewStringCmd(ctx, args...)
 	_ = c(ctx, cmd)

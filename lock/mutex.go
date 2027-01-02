@@ -267,6 +267,23 @@ func (m *Mutex) touch(ctx context.Context, pool kv.Pool, value string, expiry in
 }
 
 func (m *Mutex) actOnPoolsAsync(actFn func(kv.Pool) (bool, error)) (int, error) {
+	if len(m.pools) == 1 {
+		statusOK, actErr := actFn(m.pools[0])
+		if statusOK {
+			return 1, nil
+		}
+		if actErr == ErrLockAlreadyExpired {
+			return 0, errors.Join(nil, ErrLockAlreadyExpired)
+		}
+		if actErr != nil {
+			return 0, errors.Join(nil, &KVError{Node: 0, Err: actErr})
+		}
+		if 1 >= m.quorum {
+			return 0, &ErrTaken{Nodes: []int{0}}
+		}
+		return 0, errors.Join(nil, &ErrNodeTaken{Node: 0})
+	}
+
 	type result struct {
 		node     int
 		statusOK bool

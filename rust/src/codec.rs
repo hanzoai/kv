@@ -82,9 +82,48 @@ pub enum ZapKvValue {
 impl ZapKvValue {
     /// Encodes this value into little-endian binary TLV bytes.
     pub fn encode_tlv(&self) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
+        let len = self.encoded_tlv_len(0)?;
+        let mut out = Vec::with_capacity(len);
         self.append_tlv(&mut out, 0)?;
         Ok(out)
+    }
+
+    fn encoded_tlv_len(&self, depth: usize) -> Result<usize, Error> {
+        if depth > MAX_TLV_DEPTH {
+            return Err(Error::Protocol("kv zap: TLV nesting depth exceeded".into()));
+        }
+        match self {
+            Self::Null => Ok(1),
+            Self::String(bytes) => {
+                let _ = u32::try_from(bytes.len())
+                    .map_err(|_| Error::Protocol("kv zap: TLV string too large".into()))?;
+                bytes
+                    .len()
+                    .checked_add(5)
+                    .ok_or_else(|| Error::Protocol("kv zap: TLV string too large".into()))
+            }
+            Self::Int64(_) | Self::Double(_) => Ok(9),
+            Self::Error(msg) => {
+                let _ = u32::try_from(msg.len())
+                    .map_err(|_| Error::Protocol("kv zap: TLV error too large".into()))?;
+                msg.len()
+                    .checked_add(5)
+                    .ok_or_else(|| Error::Protocol("kv zap: TLV error too large".into()))
+            }
+            Self::Array(items) => {
+                let _ = u32::try_from(items.len())
+                    .map_err(|_| Error::Protocol("kv zap: TLV array too large".into()))?;
+                let mut total = 5usize;
+                for item in items {
+                    let elem_len = item.encoded_tlv_len(depth + 1)?;
+                    total = total
+                        .checked_add(elem_len)
+                        .ok_or_else(|| Error::Protocol("kv zap: TLV array too large".into()))?;
+                }
+                Ok(total)
+            }
+            Self::Bool(_) => Ok(2),
+        }
     }
 
     fn append_tlv(&self, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> {
@@ -359,42 +398,54 @@ pub fn encode_kv_request_into(
         )));
     }
 
-    buf.clear();
-    buf.resize(total, 0);
-    buf[0..4].copy_from_slice(&ZAP_KV_MAGIC);
-    buf[4..6].copy_from_slice(&ZAP_KV_VERSION.to_le_bytes());
-    buf[6..8].copy_from_slice(&ZAP_MSG_KV_BIN.to_le_bytes());
-    buf[8..12].copy_from_slice(&(root_off as u32).to_le_bytes());
-    buf[12..16].copy_from_slice(&(total as u32).to_le_bytes());
-
-    buf[root_off + ZAP_REQ_DB..root_off + ZAP_REQ_DB + 4].copy_from_slice(&db.to_le_bytes());
-
     let op_pos = root_off + ZAP_REQ_OP;
     let op_rel = i32::try_from(op_off - op_pos)
         .map_err(|_| Error::Protocol("kv zap: op offset overflow".into()))?;
-    buf[op_pos..op_pos + 4].copy_from_slice(&op_rel.to_le_bytes());
-    buf[op_pos + 4..op_pos + 8].copy_from_slice(&(op_bytes.len() as u32).to_le_bytes());
-    buf[op_off..op_off + op_bytes.len()].copy_from_slice(op_bytes);
-
-    if args_blob_len > 0 {
+    let args_rel = if args_blob_len > 0 {
         let args_pos = root_off + ZAP_REQ_ARGS;
-        let args_rel = i32::try_from(args_off - args_pos)
-            .map_err(|_| Error::Protocol("kv zap: args offset overflow".into()))?;
-        buf[args_pos..args_pos + 4].copy_from_slice(&args_rel.to_le_bytes());
-        buf[args_pos + 4..args_pos + 8].copy_from_slice(&(args_blob_len as u32).to_le_bytes());
-        let argc = u32::try_from(args.len())
-            .map_err(|_| Error::Protocol("kv zap: arg count overflow".into()))?;
-        let mut off = args_off;
-        buf[off..off + 4].copy_from_slice(&argc.to_le_bytes());
-        off += 4;
+        i32::try_from(args_off - args_pos)
+            .map_err(|_| Error::Protocol("kv zap: args offset overflow".into()))?
+    } else {
+        0
+    };
+    let argc = if args_blob_len > 0 {
+        u32::try_from(args.len())
+            .map_err(|_| Error::Protocol("kv zap: arg count overflow".into()))?
+    } else {
+        0
+    };
+
+    buf.clear();
+    buf.reserve(total);
+    buf.extend_from_slice(&ZAP_KV_MAGIC);
+    buf.extend_from_slice(&ZAP_KV_VERSION.to_le_bytes());
+    buf.extend_from_slice(&ZAP_MSG_KV_BIN.to_le_bytes());
+    buf.extend_from_slice(&(root_off as u32).to_le_bytes());
+    buf.extend_from_slice(&(total as u32).to_le_bytes());
+
+    buf.extend_from_slice(&db.to_le_bytes());
+    buf.extend_from_slice(&op_rel.to_le_bytes());
+    buf.extend_from_slice(&(op_bytes.len() as u32).to_le_bytes());
+    if args_blob_len > 0 {
+        buf.extend_from_slice(&args_rel.to_le_bytes());
+        buf.extend_from_slice(&(args_blob_len as u32).to_le_bytes());
+    } else {
+        buf.extend_from_slice(&[0u8; 8]);
+    }
+
+    buf.extend_from_slice(op_bytes);
+    if args_blob_len > 0 {
+        buf.extend_from_slice(&argc.to_le_bytes());
         for a in args {
             let len = u32::try_from(a.len())
                 .map_err(|_| Error::Protocol("kv zap: arg too large".into()))?;
-            buf[off..off + 4].copy_from_slice(&len.to_le_bytes());
-            off += 4;
-            buf[off..off + a.len()].copy_from_slice(a);
-            off += a.len();
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(a);
         }
+    }
+    let pad = total - raw;
+    if pad > 0 {
+        buf.extend_from_slice(&[0u8; 7][..pad]);
     }
 
     Ok(())
@@ -443,32 +494,39 @@ pub fn encode_kv_response_into(
 ) -> Result<(), Error> {
     let root_off = ZAP_KV_HEADER_SIZE;
     let body_off = root_off + ZAP_KV_ROOT_SIZE;
-
-    buf.clear();
-    buf.resize(body_off, 0);
-    value.append_tlv(buf, 0)?;
-    let body_len = buf.len() - body_off;
-    let total = (buf.len() + 7) & !7;
+    let body_len = value.encoded_tlv_len(0)?;
+    let raw = body_off
+        .checked_add(body_len)
+        .ok_or_else(|| Error::Protocol("kv zap: response frame size overflow".into()))?;
+    let total = (raw + 7) & !7;
     if total > ZAP_KV_MAX_FRAME {
         return Err(Error::Protocol(format!(
             "kv zap: response frame too large ({total} > {ZAP_KV_MAX_FRAME})"
         )));
     }
-    buf.resize(total, 0);
 
-    buf[0..4].copy_from_slice(&ZAP_KV_MAGIC);
-    buf[4..6].copy_from_slice(&ZAP_KV_VERSION.to_le_bytes());
-    buf[6..8].copy_from_slice(&ZAP_MSG_KV_BIN.to_le_bytes());
-    buf[8..12].copy_from_slice(&(root_off as u32).to_le_bytes());
-    buf[12..16].copy_from_slice(&(total as u32).to_le_bytes());
+    buf.clear();
+    buf.reserve(total);
+    buf.extend_from_slice(&ZAP_KV_MAGIC);
+    buf.extend_from_slice(&ZAP_KV_VERSION.to_le_bytes());
+    buf.extend_from_slice(&ZAP_MSG_KV_BIN.to_le_bytes());
+    buf.extend_from_slice(&(root_off as u32).to_le_bytes());
+    buf.extend_from_slice(&(total as u32).to_le_bytes());
 
-    buf[root_off + ZAP_RESP_STATUS..root_off + ZAP_RESP_STATUS + 4]
-        .copy_from_slice(&status.to_le_bytes());
+    buf.extend_from_slice(&status.to_le_bytes());
     if body_len > 0 {
-        let pos = root_off + ZAP_RESP_BODY;
         let rel = (ZAP_KV_ROOT_SIZE - ZAP_RESP_BODY) as i32;
-        buf[pos..pos + 4].copy_from_slice(&rel.to_le_bytes());
-        buf[pos + 4..pos + 8].copy_from_slice(&(body_len as u32).to_le_bytes());
+        buf.extend_from_slice(&rel.to_le_bytes());
+        buf.extend_from_slice(&(body_len as u32).to_le_bytes());
+    } else {
+        buf.extend_from_slice(&[0u8; 8]);
+    }
+    buf.extend_from_slice(&[0u8; ZAP_KV_ROOT_SIZE - ZAP_RESP_BODY - 8]);
+
+    value.append_tlv(buf, 0)?;
+    let pad = total - raw;
+    if pad > 0 {
+        buf.extend_from_slice(&[0u8; 7][..pad]);
     }
     Ok(())
 }

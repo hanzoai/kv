@@ -248,18 +248,77 @@ func addMetricsHook(rdb *kv.Client, conf *config) error {
 		return err
 	}
 
-	rdb.AddHook(&metricsHook{
+	rdb.AddHook(newMetricsHook(createTime, useTime, conf.attrs))
+	return nil
+}
+
+type metricOutcome int
+
+const (
+	outcomeOK metricOutcome = iota
+	outcomeNil
+	outcomeCanceled
+	outcomeTimeout
+	outcomeOtherErr
+	outcomeCount
+)
+
+func classifyOutcome(err error) metricOutcome {
+	switch {
+	case err == nil:
+		return outcomeOK
+	case err == kv.Nil:
+		return outcomeNil
+	case errors.Is(err, context.Canceled):
+		return outcomeCanceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return outcomeTimeout
+	default:
+		return outcomeOtherErr
+	}
+}
+
+func buildOutcomeRecordOpts(base []attribute.KeyValue, extra ...attribute.KeyValue) [outcomeCount]metric.RecordOption {
+	outcomeAttrs := [outcomeCount][2]attribute.KeyValue{
+		outcomeOK:       {attribute.String("status", "ok"), attribute.String("error_type", "none")},
+		outcomeNil:      {attribute.String("status", "nil"), attribute.String("error_type", "other")},
+		outcomeCanceled: {attribute.String("status", "error"), attribute.String("error_type", "context_canceled")},
+		outcomeTimeout:  {attribute.String("status", "error"), attribute.String("error_type", "context_timeout")},
+		outcomeOtherErr: {attribute.String("status", "error"), attribute.String("error_type", "other")},
+	}
+	var opts [outcomeCount]metric.RecordOption
+	buf := make([]attribute.KeyValue, 0, len(base)+len(extra)+2)
+	for i := range outcomeAttrs {
+		buf = append(buf[:0], base...)
+		buf = append(buf, extra...)
+		buf = append(buf, outcomeAttrs[i][0], outcomeAttrs[i][1])
+		opts[i] = metric.WithAttributeSet(attribute.NewSet(buf...))
+	}
+	return opts
+}
+
+func newMetricsHook(
+	createTime metric.Float64Histogram,
+	useTime metric.Float64Histogram,
+	attrs []attribute.KeyValue,
+) *metricsHook {
+	return &metricsHook{
 		createTime: createTime,
 		useTime:    useTime,
-		attrs:      conf.attrs,
-	})
-	return nil
+		attrs:      attrs,
+		dialOpts:   buildOutcomeRecordOpts(attrs),
+		cmdOpts:    buildOutcomeRecordOpts(attrs, attribute.String("type", "command")),
+		pipeOpts:   buildOutcomeRecordOpts(attrs, attribute.String("type", "pipeline")),
+	}
 }
 
 type metricsHook struct {
 	createTime metric.Float64Histogram
 	useTime    metric.Float64Histogram
 	attrs      []attribute.KeyValue
+	dialOpts   [outcomeCount]metric.RecordOption
+	cmdOpts    [outcomeCount]metric.RecordOption
+	pipeOpts   [outcomeCount]metric.RecordOption
 }
 
 var _ kv.Hook = (*metricsHook)(nil)
@@ -272,12 +331,7 @@ func (mh *metricsHook) DialHook(hook kv.DialHook) kv.DialHook {
 
 		dur := time.Since(start)
 
-		attrs := make([]attribute.KeyValue, 0, len(mh.attrs)+2)
-		attrs = append(attrs, mh.attrs...)
-		attrs = append(attrs, statusAttr(err))
-		attrs = append(attrs, errorTypeAttribute(err))
-
-		mh.createTime.Record(ctx, milliseconds(dur), metric.WithAttributeSet(attribute.NewSet(attrs...)))
+		mh.createTime.Record(ctx, milliseconds(dur), mh.dialOpts[classifyOutcome(err)])
 		return conn, err
 	}
 }
@@ -290,13 +344,7 @@ func (mh *metricsHook) ProcessHook(hook kv.ProcessHook) kv.ProcessHook {
 
 		dur := time.Since(start)
 
-		attrs := make([]attribute.KeyValue, 0, len(mh.attrs)+3)
-		attrs = append(attrs, mh.attrs...)
-		attrs = append(attrs, attribute.String("type", "command"))
-		attrs = append(attrs, statusAttr(err))
-		attrs = append(attrs, errorTypeAttribute(err))
-
-		mh.useTime.Record(ctx, milliseconds(dur), metric.WithAttributeSet(attribute.NewSet(attrs...)))
+		mh.useTime.Record(ctx, milliseconds(dur), mh.cmdOpts[classifyOutcome(err)])
 
 		return err
 	}
@@ -312,13 +360,7 @@ func (mh *metricsHook) ProcessPipelineHook(
 
 		dur := time.Since(start)
 
-		attrs := make([]attribute.KeyValue, 0, len(mh.attrs)+3)
-		attrs = append(attrs, mh.attrs...)
-		attrs = append(attrs, attribute.String("type", "pipeline"))
-		attrs = append(attrs, statusAttr(err))
-		attrs = append(attrs, errorTypeAttribute(err))
-
-		mh.useTime.Record(ctx, milliseconds(dur), metric.WithAttributeSet(attribute.NewSet(attrs...)))
+		mh.useTime.Record(ctx, milliseconds(dur), mh.pipeOpts[classifyOutcome(err)])
 
 		return err
 	}
@@ -326,27 +368,4 @@ func (mh *metricsHook) ProcessPipelineHook(
 
 func milliseconds(d time.Duration) float64 {
 	return float64(d) / float64(time.Millisecond)
-}
-
-func statusAttr(err error) attribute.KeyValue {
-	if err != nil {
-		if err == kv.Nil {
-			return attribute.String("status", "nil")
-		}
-		return attribute.String("status", "error")
-	}
-	return attribute.String("status", "ok")
-}
-
-func errorTypeAttribute(err error) attribute.KeyValue {
-	switch {
-	case err == nil:
-		return attribute.String("error_type", "none")
-	case errors.Is(err, context.Canceled):
-		return attribute.String("error_type", "context_canceled")
-	case errors.Is(err, context.DeadlineExceeded):
-		return attribute.String("error_type", "context_timeout")
-	default:
-		return attribute.String("error_type", "other")
-	}
 }

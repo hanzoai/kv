@@ -213,7 +213,8 @@ impl Client {
         now_us: i64,
         max_delay_us: i64,
     ) -> Result<RateLimitResult, Error> {
-        let rate_s = rate_per_us.to_string();
+        let mut rate_buf = [0u8; 32];
+        let rate_bytes = fmt_f64(rate_per_us, &mut rate_buf);
         let mut burst_buf = [0u8; 24];
         let mut ttl_buf = [0u8; 24];
         let mut now_buf = [0u8; 24];
@@ -222,7 +223,7 @@ impl Client {
             "RATELIMIT",
             &[
                 key,
-                rate_s.as_bytes(),
+                rate_bytes.as_ref(),
                 fmt_i64(burst, &mut burst_buf),
                 fmt_i64(ttl_secs, &mut ttl_buf),
                 fmt_i64(now_us, &mut now_buf),
@@ -235,6 +236,18 @@ impl Client {
     /// Publishes `message` to `channel`, returning the receiver count (`PUBLISH`).
     pub fn publish(&self, channel: &[u8], message: &[u8]) -> Result<i64, Error> {
         expect_i64("PUBLISH", self.exec("PUBLISH", &[channel, message])?)
+    }
+}
+
+fn fmt_f64(v: f64, buf: &mut [u8; 32]) -> std::borrow::Cow<'_, [u8]> {
+    use std::io::Write;
+    let mut cur = &mut buf[..];
+    let start_len = cur.len();
+    if write!(cur, "{v}").is_ok() {
+        let written = start_len - cur.len();
+        std::borrow::Cow::Borrowed(&buf[..written])
+    } else {
+        std::borrow::Cow::Owned(v.to_string().into_bytes())
     }
 }
 

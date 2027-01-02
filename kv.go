@@ -1196,6 +1196,12 @@ type PoolStats pool.Stats
 
 // PoolStats returns connection pool stats.
 func (c *Client) PoolStats() *PoolStats {
+	if c.opt.UseZAP {
+		if zp := c.zapPool.Load(); zp != nil {
+			return (*PoolStats)(zp.Stats())
+		}
+		return &PoolStats{}
+	}
 	stats := c.connPool.Stats()
 	stats.PubSubStats = *(c.pubSubPool.Stats())
 	return (*PoolStats)(stats)
