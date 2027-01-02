@@ -3,7 +3,7 @@ package kv
 import (
 	"context"
 
-	"github.com/hanzokv/go/v9/internal/hashtag"
+	"hanzo.ai/kv/v10/internal/hashtag"
 )
 
 // SetCmdable is an interface for KV set commands.

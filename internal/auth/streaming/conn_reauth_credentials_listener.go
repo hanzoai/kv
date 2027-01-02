@@ -1,8 +1,8 @@
 package streaming
 
 import (
-	"github.com/hanzokv/go/v9/auth"
-	"github.com/hanzokv/go/v9/internal/pool"
+	"hanzo.ai/kv/v10/auth"
+	"hanzo.ai/kv/v10/internal/pool"
 )
 
 // ConnReAuthCredentialsListener is a credentials listener for a specific connection

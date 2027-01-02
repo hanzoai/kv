@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/hanzokv/go/v9"
+	"hanzo.ai/kv/v10"
 )
 
 // STEP_END

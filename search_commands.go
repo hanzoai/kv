@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/hanzokv/go/v9/internal"
-	"github.com/hanzokv/go/v9/internal/proto"
+	"hanzo.ai/kv/v10/internal"
+	"hanzo.ai/kv/v10/internal/proto"
 )
 
 type SearchCmdable interface {

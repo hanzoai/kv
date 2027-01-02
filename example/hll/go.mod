@@ -1,10 +1,10 @@
-module github.com/hanzokv/go/example/hll
+module hanzo.ai/kv/example/hll
 
 go 1.27.5
 
-replace github.com/hanzokv/go/v9 => ../..
+replace hanzo.ai/kv/v10 => ../..
 
-require github.com/hanzokv/go/v9 v9.18.0-beta.2
+require hanzo.ai/kv/v10 v10.0.0
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect

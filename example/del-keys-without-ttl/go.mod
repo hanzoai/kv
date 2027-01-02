@@ -1,11 +1,11 @@
-module github.com/hanzokv/go/example/del-keys-without-ttl
+module hanzo.ai/kv/example/del-keys-without-ttl
 
 go 1.27.5
 
-replace github.com/hanzokv/go/v9 => ../..
+replace hanzo.ai/kv/v10 => ../..
 
 require (
-	github.com/hanzokv/go/v9 v9.18.0-beta.2
+	hanzo.ai/kv/v10 v10.0.0
 	go.uber.org/zap v1.24.0
 )
 

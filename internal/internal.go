@@ -3,7 +3,7 @@ package internal
 import (
 	"time"
 
-	"github.com/hanzokv/go/v9/internal/rand"
+	"hanzo.ai/kv/v10/internal/rand"
 )
 
 func RetryBackoff(retry int, minBackoff, maxBackoff time.Duration) time.Duration {

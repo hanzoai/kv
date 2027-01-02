@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzokv/go/v9/internal/pool"
-	"github.com/hanzokv/go/v9/internal/proto"
+	"hanzo.ai/kv/v10/internal/pool"
+	"hanzo.ai/kv/v10/internal/proto"
 )
 
 // TestHandler implements NotificationHandler interface for testing

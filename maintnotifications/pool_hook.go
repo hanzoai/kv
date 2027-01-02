@@ -6,9 +6,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzokv/go/v9/internal"
-	"github.com/hanzokv/go/v9/internal/maintnotifications/logs"
-	"github.com/hanzokv/go/v9/internal/pool"
+	"hanzo.ai/kv/v10/internal"
+	"hanzo.ai/kv/v10/internal/maintnotifications/logs"
+	"hanzo.ai/kv/v10/internal/pool"
 )
 
 // OperationsManagerInterface defines the interface for completing handoff operations

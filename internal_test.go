@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzokv/go/v9/internal/pool"
-	"github.com/hanzokv/go/v9/internal/proto"
+	"hanzo.ai/kv/v10/internal/pool"
+	"hanzo.ai/kv/v10/internal/proto"
 
 	. "github.com/bsm/ginkgo/v2"
 	. "github.com/bsm/gomega"

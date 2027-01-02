@@ -8,10 +8,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzokv/go/v9/internal"
-	"github.com/hanzokv/go/v9/internal/pool"
-	"github.com/hanzokv/go/v9/internal/proto"
-	"github.com/hanzokv/go/v9/push"
+	"hanzo.ai/kv/v10/internal"
+	"hanzo.ai/kv/v10/internal/pool"
+	"hanzo.ai/kv/v10/internal/proto"
+	"hanzo.ai/kv/v10/push"
 )
 
 // PubSub implements Pub/Sub commands as described in

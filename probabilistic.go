@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/hanzokv/go/v9/internal/proto"
+	"hanzo.ai/kv/v10/internal/proto"
 )
 
 type ProbabilisticCmdable interface {

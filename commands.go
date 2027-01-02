@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hanzokv/go/v9/internal"
+	"hanzo.ai/kv/v10/internal"
 )
 
 // KeepTTL is a KV KEEPTTL option to keep existing TTL, it requires your kv-server version >= 6.0,

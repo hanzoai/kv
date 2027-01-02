@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/hanzokv/go/v9/internal"
+	"hanzo.ai/kv/v10/internal"
 )
 
 type LogLevelT = internal.LogLevelT

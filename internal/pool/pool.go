@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hanzokv/go/v9/internal"
-	"github.com/hanzokv/go/v9/internal/proto"
-	"github.com/hanzokv/go/v9/internal/rand"
+	"hanzo.ai/kv/v10/internal"
+	"hanzo.ai/kv/v10/internal/proto"
+	"hanzo.ai/kv/v10/internal/rand"
 )
 
 var (

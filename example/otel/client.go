@@ -12,11 +12,11 @@ import (
 
 	"github.com/uptrace/uptrace-go/uptrace"
 
-	"github.com/hanzokv/go/extra/kvotel/v9"
-	"github.com/hanzokv/go/v9"
+	"hanzo.ai/kv/extra/kvotel/v10"
+	"hanzo.ai/kv/v10"
 )
 
-var tracer = otel.Tracer("github.com/hanzokv/go/example/otel")
+var tracer = otel.Tracer("hanzo.ai/kv/example/otel")
 
 func main() {
 	ctx := context.Background()

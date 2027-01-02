@@ -1,16 +1,16 @@
-module github.com/hanzokv/go/example/otel
+module hanzo.ai/kv/example/otel
 
 go 1.27.5
 
-replace github.com/hanzokv/go/v9 => ../..
+replace hanzo.ai/kv/v10 => ../..
 
-replace github.com/hanzokv/go/extra/kvotel/v9 => ../../extra/kvotel
+replace hanzo.ai/kv/extra/kvotel/v10 => ../../extra/kvotel
 
-replace github.com/hanzokv/go/extra/kvcmd/v9 => ../../extra/kvcmd
+replace hanzo.ai/kv/extra/kvcmd/v10 => ../../extra/kvcmd
 
 require (
-	github.com/hanzokv/go/extra/kvotel/v9 v9.18.0-beta.2
-	github.com/hanzokv/go/v9 v9.21.1
+	hanzo.ai/kv/extra/kvotel/v10 v10.0.0
+	hanzo.ai/kv/v10 v10.0.0
 	github.com/uptrace/uptrace-go v1.21.0
 	go.opentelemetry.io/otel v1.22.0
 )
@@ -23,7 +23,7 @@ require (
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/golang/protobuf v1.5.3 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.19.0 // indirect
-	github.com/hanzokv/go/extra/kvcmd/v9 v9.21.1 // indirect
+	hanzo.ai/kv/extra/kvcmd/v10 v10.0.0 // indirect
 	go.opentelemetry.io/contrib/instrumentation/runtime v0.46.1 // indirect
 	go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc v0.44.0 // indirect
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace v1.21.0 // indirect

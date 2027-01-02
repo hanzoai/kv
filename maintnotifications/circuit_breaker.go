@@ -6,8 +6,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hanzokv/go/v9/internal"
-	"github.com/hanzokv/go/v9/internal/maintnotifications/logs"
+	"hanzo.ai/kv/v10/internal"
+	"hanzo.ai/kv/v10/internal/maintnotifications/logs"
 )
 
 // CircuitBreakerState represents the state of a circuit breaker

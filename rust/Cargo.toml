@@ -1,6 +1,6 @@
 [package]
 name = "hanzo-kv"
-version = "9.23.2"
+version = "10.0.0"
 edition = "2021"
 rust-version = "1.90.0"
 description = "Pure-PQ ML-KEM-1024 + ML-DSA-65/87 binary ZAP 302 client for Hanzo KV (:9999 and /run/hanzo/zapdb.sock)"

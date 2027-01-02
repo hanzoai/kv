@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hanzokv/go/v9/internal/hashtag"
+	"hanzo.ai/kv/v10/internal/hashtag"
 )
 
 type SortedSetCmdable interface {

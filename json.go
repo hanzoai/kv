@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/hanzokv/go/v9/internal/proto"
-	"github.com/hanzokv/go/v9/internal/util"
+	"hanzo.ai/kv/v10/internal/proto"
+	"hanzo.ai/kv/v10/internal/util"
 )
 
 // -------------------------------------------

@@ -1,14 +1,14 @@
-module github.com/hanzokv/go/extra/kvcensus/v9
+module hanzo.ai/kv/extra/kvcensus/v10
 
 go 1.27.5
 
-replace github.com/hanzokv/go/v9 => ../..
+replace hanzo.ai/kv/v10 => ../..
 
-replace github.com/hanzokv/go/extra/kvcmd/v9 => ../kvcmd
+replace hanzo.ai/kv/extra/kvcmd/v10 => ../kvcmd
 
 require (
-	github.com/hanzokv/go/extra/kvcmd/v9 v9.21.1
-	github.com/hanzokv/go/v9 v9.21.1
+	hanzo.ai/kv/extra/kvcmd/v10 v10.0.0
+	hanzo.ai/kv/v10 v10.0.0
 	go.opencensus.io v0.24.0
 )
 

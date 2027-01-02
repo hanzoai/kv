@@ -6,9 +6,9 @@ import (
 	"net"
 	"strings"
 
-	"github.com/hanzokv/go/v9/internal"
-	"github.com/hanzokv/go/v9/internal/hashtag"
-	"github.com/hanzokv/go/v9/internal/pool"
+	"hanzo.ai/kv/v10/internal"
+	"hanzo.ai/kv/v10/internal/hashtag"
+	"hanzo.ai/kv/v10/internal/pool"
 )
 
 func (c *baseClient) Pool() pool.Pooler {

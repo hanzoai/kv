@@ -10,7 +10,7 @@ Matches `zapdb`'s multi-language SDK layout while preserving the root Go module 
 
 ```text
 hanzoai/kv/
-├── go.mod                 # Go module: github.com/hanzokv/go/v9 (package kv, v9.23.x)
+├── go.mod                 # Go module: hanzo.ai/kv/v10 (package kv, v9.23.x)
 ├── zap_transport.go       # Native Go Pure-PQ mTLS 1.3 binary ZAP 302 transport
 ├── extra/                 # Companion Go modules (kvotel, kvcmd, kvprometheus, kvcensus)
 ├── rust/                  # Native Rust client crate (`hanzo-kv`)
@@ -39,9 +39,9 @@ hanzoai/kv/
 | `ZAP_TLS_DIR` | `/etc/hanzo/pq-zap-tls` | Directory containing `{ca.crt, tls.crt, tls.key}` (`ML-DSA-65/87`) |
 | `ZAP_TLS_SERVER_NAME` | `hanzo-pq-zap.internal` | Expected server TLS SNI |
 
-## Go (`github.com/hanzokv/go/v9`)
+## Go (`hanzo.ai/kv/v10`)
 
-The Go module path remains `github.com/hanzokv/go/v9` (`package kv`) to preserve zero-churn compatibility for live Go services (a `hanzo.ai/kv` vanity alias can be layered separately without breaking existing `go.mod` graphs).
+The Go module path remains `hanzo.ai/kv/v10` (`package kv`) to preserve zero-churn compatibility for live Go services (a `hanzo.ai/kv` vanity alias can be layered separately without breaking existing `go.mod` graphs).
 
 ```go
 package main
@@ -50,7 +50,7 @@ import (
     "context"
     "fmt"
 
-    "github.com/hanzokv/go/v9"
+    "hanzo.ai/kv/v10"
 )
 
 func main() {

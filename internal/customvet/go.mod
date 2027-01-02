@@ -1,4 +1,4 @@
-module github.com/hanzokv/go/internal/customvet
+module hanzo.ai/kv/internal/customvet
 
 go 1.27.5
 

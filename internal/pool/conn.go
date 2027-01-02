@@ -11,9 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hanzokv/go/v9/internal"
-	"github.com/hanzokv/go/v9/internal/maintnotifications/logs"
-	"github.com/hanzokv/go/v9/internal/proto"
+	"hanzo.ai/kv/v10/internal"
+	"hanzo.ai/kv/v10/internal/maintnotifications/logs"
+	"hanzo.ai/kv/v10/internal/proto"
 )
 
 var noDeadline = time.Time{}

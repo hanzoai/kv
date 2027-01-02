@@ -4,7 +4,7 @@ import (
 	"context"
 	"strconv"
 
-	"github.com/hanzokv/go/v9/internal/proto"
+	"hanzo.ai/kv/v10/internal/proto"
 )
 
 type TimeseriesCmdable interface {

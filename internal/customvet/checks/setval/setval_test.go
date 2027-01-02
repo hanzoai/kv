@@ -5,7 +5,7 @@ import (
 
 	"golang.org/x/tools/go/analysis/analysistest"
 
-	"github.com/hanzokv/go/internal/customvet/checks/setval"
+	"hanzo.ai/kv/internal/customvet/checks/setval"
 )
 
 func Test(t *testing.T) {

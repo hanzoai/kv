@@ -6,8 +6,8 @@ import (
 	"net"
 	"time"
 
-	"github.com/hanzokv/go/v9/internal/interfaces"
-	"github.com/hanzokv/go/v9/push"
+	"hanzo.ai/kv/v10/internal/interfaces"
+	"hanzo.ai/kv/v10/push"
 )
 
 // ErrInvalidCommand is returned when an invalid command is passed to ExecuteCommand.

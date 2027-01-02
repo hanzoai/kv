@@ -1,7 +1,7 @@
 package helper
 
 import (
-	"github.com/hanzokv/go/v9/internal/util"
+	"hanzo.ai/kv/v10/internal/util"
 	"github.com/zeebo/xxh3"
 )
 

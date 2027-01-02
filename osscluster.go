@@ -15,15 +15,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hanzokv/go/v9/auth"
-	"github.com/hanzokv/go/v9/internal"
-	"github.com/hanzokv/go/v9/internal/hashtag"
-	"github.com/hanzokv/go/v9/internal/pool"
-	"github.com/hanzokv/go/v9/internal/proto"
-	"github.com/hanzokv/go/v9/internal/rand"
-	"github.com/hanzokv/go/v9/internal/routing"
-	"github.com/hanzokv/go/v9/maintnotifications"
-	"github.com/hanzokv/go/v9/push"
+	"hanzo.ai/kv/v10/auth"
+	"hanzo.ai/kv/v10/internal"
+	"hanzo.ai/kv/v10/internal/hashtag"
+	"hanzo.ai/kv/v10/internal/pool"
+	"hanzo.ai/kv/v10/internal/proto"
+	"hanzo.ai/kv/v10/internal/rand"
+	"hanzo.ai/kv/v10/internal/routing"
+	"hanzo.ai/kv/v10/maintnotifications"
+	"hanzo.ai/kv/v10/push"
 )
 
 const (

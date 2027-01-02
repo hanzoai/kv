@@ -9,7 +9,7 @@ import (
 	. "github.com/bsm/ginkgo/v2"
 	. "github.com/bsm/gomega"
 
-	"github.com/hanzokv/go/v9/internal/util"
+	"hanzo.ai/kv/v10/internal/util"
 )
 
 type data struct {

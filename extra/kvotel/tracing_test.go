@@ -16,7 +16,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/hanzokv/go/v9"
+	"hanzo.ai/kv/v10"
 )
 
 type providerFunc func(name string, opts ...trace.TracerOption) trace.TracerProvider

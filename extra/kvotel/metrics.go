@@ -12,7 +12,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
-	"github.com/hanzokv/go/v9"
+	"hanzo.ai/kv/v10"
 )
 
 type metricsState struct {

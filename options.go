@@ -13,12 +13,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hanzokv/go/v9/auth"
-	"github.com/hanzokv/go/v9/internal/pool"
-	"github.com/hanzokv/go/v9/internal/proto"
-	"github.com/hanzokv/go/v9/internal/util"
-	"github.com/hanzokv/go/v9/maintnotifications"
-	"github.com/hanzokv/go/v9/push"
+	"hanzo.ai/kv/v10/auth"
+	"hanzo.ai/kv/v10/internal/pool"
+	"hanzo.ai/kv/v10/internal/proto"
+	"hanzo.ai/kv/v10/internal/util"
+	"hanzo.ai/kv/v10/maintnotifications"
+	"hanzo.ai/kv/v10/push"
 )
 
 // Limiter is the interface of a rate limiter or a circuit breaker.

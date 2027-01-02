@@ -1,7 +1,7 @@
 package kv
 
 import (
-	"github.com/hanzokv/go/v9/push"
+	"hanzo.ai/kv/v10/push"
 )
 
 // NewPushNotificationProcessor creates a new push notification processor

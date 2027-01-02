@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hanzokv/go/v9/internal/util"
+	"hanzo.ai/kv/v10/internal/util"
 )
 
 func Sleep(ctx context.Context, dur time.Duration) error {

@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	logs2 "github.com/hanzokv/go/v9/internal/maintnotifications/logs"
-	"github.com/hanzokv/go/v9/logging"
-	"github.com/hanzokv/go/v9/maintnotifications"
+	logs2 "hanzo.ai/kv/v10/internal/maintnotifications/logs"
+	"hanzo.ai/kv/v10/logging"
+	"hanzo.ai/kv/v10/maintnotifications"
 )
 
 // TestTLSConfigurationsPushNotifications tests push notifications with different TLS configurations

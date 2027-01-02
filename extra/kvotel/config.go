@@ -3,7 +3,7 @@ package kvotel
 import (
 	"strings"
 
-	"github.com/hanzokv/go/v9"
+	"hanzo.ai/kv/v10"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"

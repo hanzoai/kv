@@ -6,8 +6,8 @@ import (
 
 	"go.opencensus.io/trace"
 
-	"github.com/hanzokv/go/extra/kvcmd/v9"
-	"github.com/hanzokv/go/v9"
+	"hanzo.ai/kv/extra/kvcmd/v10"
+	"hanzo.ai/kv/v10"
 )
 
 type TracingHook struct{}

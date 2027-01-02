@@ -3,8 +3,8 @@ package kv
 import (
 	"context"
 
-	"github.com/hanzokv/go/v9/internal/pool"
-	"github.com/hanzokv/go/v9/internal/proto"
+	"hanzo.ai/kv/v10/internal/pool"
+	"hanzo.ai/kv/v10/internal/proto"
 )
 
 // TxFailedErr transaction kv failed.

@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/hanzokv/go/v9/internal"
-	"github.com/hanzokv/go/v9/internal/maintnotifications/logs"
-	"github.com/hanzokv/go/v9/internal/pool"
-	"github.com/hanzokv/go/v9/push"
+	"hanzo.ai/kv/v10/internal"
+	"hanzo.ai/kv/v10/internal/maintnotifications/logs"
+	"hanzo.ai/kv/v10/internal/pool"
+	"hanzo.ai/kv/v10/push"
 )
 
 // contextKey is a custom type for context keys to avoid collisions

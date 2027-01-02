@@ -1,11 +1,11 @@
-module github.com/hanzokv/go/extra/kvprometheus/v9
+module hanzo.ai/kv/extra/kvprometheus/v10
 
 go 1.27.5
 
-replace github.com/hanzokv/go/v9 => ../..
+replace hanzo.ai/kv/v10 => ../..
 
 require (
-	github.com/hanzokv/go/v9 v9.21.1
+	hanzo.ai/kv/v10 v10.0.0
 	github.com/prometheus/client_golang v1.14.0
 )
 

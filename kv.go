@@ -9,14 +9,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hanzokv/go/v9/auth"
-	"github.com/hanzokv/go/v9/internal"
-	"github.com/hanzokv/go/v9/internal/auth/streaming"
-	"github.com/hanzokv/go/v9/internal/hscan"
-	"github.com/hanzokv/go/v9/internal/pool"
-	"github.com/hanzokv/go/v9/internal/proto"
-	"github.com/hanzokv/go/v9/maintnotifications"
-	"github.com/hanzokv/go/v9/push"
+	"hanzo.ai/kv/v10/auth"
+	"hanzo.ai/kv/v10/internal"
+	"hanzo.ai/kv/v10/internal/auth/streaming"
+	"hanzo.ai/kv/v10/internal/hscan"
+	"hanzo.ai/kv/v10/internal/pool"
+	"hanzo.ai/kv/v10/internal/proto"
+	"hanzo.ai/kv/v10/maintnotifications"
+	"hanzo.ai/kv/v10/push"
 )
 
 // Scanner internal/hscan.Scanner exposed interface.

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hanzokv/go/v9"
-	"github.com/hanzokv/go/v9/internal/proto"
+	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv/v10/internal/proto"
 )
 
 // TestTypedErrorsWithHookWrapping demonstrates that typed errors work correctly

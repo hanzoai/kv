@@ -13,12 +13,12 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.24.0"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/hanzokv/go/extra/kvcmd/v9"
-	"github.com/hanzokv/go/v9"
+	"hanzo.ai/kv/extra/kvcmd/v10"
+	"hanzo.ai/kv/v10"
 )
 
 const (
-	instrumName = "github.com/hanzokv/go/extra/kvotel"
+	instrumName = "hanzo.ai/kv/extra/kvotel"
 )
 
 func InstrumentTracing(rdb kv.UniversalClient, opts ...TracingOption) error {
@@ -115,7 +115,7 @@ func (th *tracingHook) ProcessHook(hook kv.ProcessHook) kv.ProcessHook {
 
 		attrs := make([]attribute.KeyValue, 0, 8)
 		if th.conf.callerEnabled {
-			fn, file, line := funcFileLine("github.com/hanzokv/go")
+			fn, file, line := funcFileLine("hanzo.ai/kv")
 			attrs = append(attrs,
 				semconv.CodeFunction(fn),
 				semconv.CodeFilepath(file),
@@ -157,7 +157,7 @@ func (th *tracingHook) ProcessPipelineHook(
 		)
 
 		if th.conf.callerEnabled {
-			fn, file, line := funcFileLine("github.com/hanzokv/go")
+			fn, file, line := funcFileLine("hanzo.ai/kv")
 			attrs = append(attrs,
 				semconv.CodeFunction(fn),
 				semconv.CodeFilepath(file),

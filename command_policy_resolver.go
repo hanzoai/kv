@@ -4,7 +4,7 @@ import (
 	"context"
 	"strings"
 
-	"github.com/hanzokv/go/v9/internal/routing"
+	"hanzo.ai/kv/v10/internal/routing"
 )
 
 type (

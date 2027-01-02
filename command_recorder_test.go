@@ -5,7 +5,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/hanzokv/go/v9"
+	"hanzo.ai/kv/v10"
 )
 
 // commandRecorder records the last N commands executed by a KV client.

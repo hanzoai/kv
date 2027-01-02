@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzokv/go/v9"
-	"github.com/hanzokv/go/v9/logging"
-	"github.com/hanzokv/go/v9/maintnotifications"
+	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv/v10/logging"
+	"hanzo.ai/kv/v10/maintnotifications"
 )
 
 // TestStressPushNotifications tests push notifications under extreme stress conditions

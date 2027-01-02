@@ -12,11 +12,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzokv/go/v9/internal"
-	"github.com/hanzokv/go/v9/internal/hscan"
-	"github.com/hanzokv/go/v9/internal/proto"
-	"github.com/hanzokv/go/v9/internal/routing"
-	"github.com/hanzokv/go/v9/internal/util"
+	"hanzo.ai/kv/v10/internal"
+	"hanzo.ai/kv/v10/internal/hscan"
+	"hanzo.ai/kv/v10/internal/proto"
+	"hanzo.ai/kv/v10/internal/routing"
+	"hanzo.ai/kv/v10/internal/util"
 )
 
 // keylessCommands contains KV commands that have empty key specifications (9th slot empty)

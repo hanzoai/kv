@@ -3,7 +3,7 @@ package main
 import (
 	"golang.org/x/tools/go/analysis/multichecker"
 
-	"github.com/hanzokv/go/internal/customvet/checks/setval"
+	"hanzo.ai/kv/internal/customvet/checks/setval"
 )
 
 func main() {

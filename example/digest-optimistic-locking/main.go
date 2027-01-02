@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/hanzokv/go/v9"
-	"github.com/hanzokv/go/v9/helper"
+	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv/v10/helper"
 )
 
 func main() {

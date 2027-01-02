@@ -1,13 +1,13 @@
-module github.com/hanzokv/go/extra/kvcmd/v9
+module hanzo.ai/kv/extra/kvcmd/v10
 
 go 1.27.5
 
-replace github.com/hanzokv/go/v9 => ../..
+replace hanzo.ai/kv/v10 => ../..
 
 require (
 	github.com/bsm/ginkgo/v2 v2.12.0
 	github.com/bsm/gomega v1.27.10
-	github.com/hanzokv/go/v9 v9.21.1
+	hanzo.ai/kv/v10 v10.0.0
 )
 
 require (

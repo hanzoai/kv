@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzokv/go/v9/internal/pool"
+	"hanzo.ai/kv/v10/internal/pool"
 )
 
 // TestDoubleFreeTurnSimple tests the double-free bug with a simple scenario.

@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzokv/go/v9"
+	"hanzo.ai/kv/v10"
 )
 
 var (

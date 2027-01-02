@@ -4,8 +4,8 @@ import (
 	"errors"
 	"time"
 
-	"github.com/hanzokv/go/v9/auth"
-	"github.com/hanzokv/go/v9/internal/pool"
+	"hanzo.ai/kv/v10/auth"
+	"hanzo.ai/kv/v10/internal/pool"
 )
 
 // Manager coordinates streaming credentials and re-authentication for a connection pool.

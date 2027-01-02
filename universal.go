@@ -6,8 +6,8 @@ import (
 	"net"
 	"time"
 
-	"github.com/hanzokv/go/v9/auth"
-	"github.com/hanzokv/go/v9/maintnotifications"
+	"hanzo.ai/kv/v10/auth"
+	"hanzo.ai/kv/v10/maintnotifications"
 )
 
 // UniversalOptions information is required by UniversalClient to establish

@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzokv/go/v9"
-	"github.com/hanzokv/go/v9/internal/pool"
-	"github.com/hanzokv/go/v9/maintnotifications"
-	"github.com/hanzokv/go/v9/push"
+	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv/v10/internal/pool"
+	"hanzo.ai/kv/v10/maintnotifications"
+	"hanzo.ai/kv/v10/push"
 )
 
 // DiagnosticsEvent represents a notification event

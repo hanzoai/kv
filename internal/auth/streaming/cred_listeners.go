@@ -3,7 +3,7 @@ package streaming
 import (
 	"sync"
 
-	"github.com/hanzokv/go/v9/auth"
+	"hanzo.ai/kv/v10/auth"
 )
 
 // CredentialsListeners is a thread-safe collection of credentials listeners

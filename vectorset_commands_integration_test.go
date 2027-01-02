@@ -8,8 +8,8 @@ import (
 
 	. "github.com/bsm/ginkgo/v2"
 	. "github.com/bsm/gomega"
-	"github.com/hanzokv/go/v9"
-	"github.com/hanzokv/go/v9/internal/proto"
+	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv/v10/internal/proto"
 )
 
 func expectNil(err error) {

@@ -12,8 +12,8 @@ import (
 
 	. "github.com/bsm/ginkgo/v2"
 	. "github.com/bsm/gomega"
-	"github.com/hanzokv/go/v9/internal/pool"
-	"github.com/hanzokv/go/v9/logging"
+	"hanzo.ai/kv/v10/internal/pool"
+	"hanzo.ai/kv/v10/logging"
 )
 
 var _ = Describe("ConnPool", func() {

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzokv/go/v9/internal/pool"
+	"hanzo.ai/kv/v10/internal/pool"
 )
 
 // TestReAuthOnlyWhenIdle verifies that re-authentication only happens when
