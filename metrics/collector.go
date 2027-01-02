@@ -1,7 +1,10 @@
 package metrics
 
 import (
-	"github.com/prometheus/client_golang/prometheus"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
 
 	"hanzo.ai/kv"
 )
@@ -11,24 +14,28 @@ type StatGetter interface {
 	PoolStats() *kv.PoolStats
 }
 
-// Collector collects statistics from a kv client.
-// It implements the prometheus.Collector interface.
-type Collector struct {
-	getter      StatGetter
-	hitDesc     *prometheus.Desc
-	missDesc    *prometheus.Desc
-	timeoutDesc *prometheus.Desc
-	totalDesc   *prometheus.Desc
-	idleDesc    *prometheus.Desc
-	staleDesc   *prometheus.Desc
+// Snapshot holds a point-in-time copy of KV connection pool counters and gauges.
+type Snapshot struct {
+	Hits       uint32
+	Misses     uint32
+	Timeouts   uint32
+	TotalConns uint32
+	IdleConns  uint32
+	StaleConns uint32
 }
 
-var _ prometheus.Collector = (*Collector)(nil)
+// Collector exports KV connection pool statistics in OpenMetrics / VictoriaMetrics
+// text exposition format using only the Go standard library.
+type Collector struct {
+	prefix string
+	getter StatGetter
+}
 
 // NewCollector returns a new Collector based on the provided StatGetter.
-// The given namespace and subsystem are used to build the fully qualified metric name,
-// i.e. "{namespace}_{subsystem}_{metric}".
-// The provided metrics are:
+// Non-empty namespace and subsystem segments form the metric prefix
+// "{namespace}_{subsystem}_".
+//
+// Exported metrics:
 //   - pool_hit_total
 //   - pool_miss_total
 //   - pool_timeout_total
@@ -36,82 +43,101 @@ var _ prometheus.Collector = (*Collector)(nil)
 //   - pool_conn_idle_current
 //   - pool_conn_stale_total
 func NewCollector(namespace, subsystem string, getter StatGetter) *Collector {
+	var parts []string
+	if namespace != "" {
+		parts = append(parts, namespace)
+	}
+	if subsystem != "" {
+		parts = append(parts, subsystem)
+	}
+	prefix := ""
+	if len(parts) > 0 {
+		prefix = strings.Join(parts, "_") + "_"
+	}
 	return &Collector{
+		prefix: prefix,
 		getter: getter,
-		hitDesc: prometheus.NewDesc(
-			prometheus.BuildFQName(namespace, subsystem, "pool_hit_total"),
-			"Number of times a connection was found in the pool",
-			nil, nil,
-		),
-		missDesc: prometheus.NewDesc(
-			prometheus.BuildFQName(namespace, subsystem, "pool_miss_total"),
-			"Number of times a connection was not found in the pool",
-			nil, nil,
-		),
-		timeoutDesc: prometheus.NewDesc(
-			prometheus.BuildFQName(namespace, subsystem, "pool_timeout_total"),
-			"Number of times a timeout occurred when looking for a connection in the pool",
-			nil, nil,
-		),
-		totalDesc: prometheus.NewDesc(
-			prometheus.BuildFQName(namespace, subsystem, "pool_conn_total_current"),
-			"Current number of connections in the pool",
-			nil, nil,
-		),
-		idleDesc: prometheus.NewDesc(
-			prometheus.BuildFQName(namespace, subsystem, "pool_conn_idle_current"),
-			"Current number of idle connections in the pool",
-			nil, nil,
-		),
-		staleDesc: prometheus.NewDesc(
-			prometheus.BuildFQName(namespace, subsystem, "pool_conn_stale_total"),
-			"Number of times a connection was removed from the pool because it was stale",
-			nil, nil,
-		),
 	}
 }
 
-// Describe implements the prometheus.Collector interface.
-func (s *Collector) Describe(descs chan<- *prometheus.Desc) {
-	descs <- s.hitDesc
-	descs <- s.missDesc
-	descs <- s.timeoutDesc
-	descs <- s.totalDesc
-	descs <- s.idleDesc
-	descs <- s.staleDesc
+// Snapshot captures the current pool statistics from the underlying StatGetter.
+func (c *Collector) Snapshot() Snapshot {
+	if c == nil || c.getter == nil {
+		return Snapshot{}
+	}
+	stats := c.getter.PoolStats()
+	if stats == nil {
+		return Snapshot{}
+	}
+	return Snapshot{
+		Hits:       stats.Hits,
+		Misses:     stats.Misses,
+		Timeouts:   stats.Timeouts,
+		TotalConns: stats.TotalConns,
+		IdleConns:  stats.IdleConns,
+		StaleConns: stats.StaleConns,
+	}
 }
 
-// Collect implements the prometheus.Collector interface.
-func (s *Collector) Collect(metrics chan<- prometheus.Metric) {
-	stats := s.getter.PoolStats()
-	metrics <- prometheus.MustNewConstMetric(
-		s.hitDesc,
-		prometheus.CounterValue,
-		float64(stats.Hits),
-	)
-	metrics <- prometheus.MustNewConstMetric(
-		s.missDesc,
-		prometheus.CounterValue,
-		float64(stats.Misses),
-	)
-	metrics <- prometheus.MustNewConstMetric(
-		s.timeoutDesc,
-		prometheus.CounterValue,
-		float64(stats.Timeouts),
-	)
-	metrics <- prometheus.MustNewConstMetric(
-		s.totalDesc,
-		prometheus.GaugeValue,
-		float64(stats.TotalConns),
-	)
-	metrics <- prometheus.MustNewConstMetric(
-		s.idleDesc,
-		prometheus.GaugeValue,
-		float64(stats.IdleConns),
-	)
-	metrics <- prometheus.MustNewConstMetric(
-		s.staleDesc,
-		prometheus.CounterValue,
-		float64(stats.StaleConns),
-	)
+// WriteText writes pool metrics in standard OpenMetrics / VictoriaMetrics text exposition format.
+func (c *Collector) WriteText(w io.Writer) error {
+	s := c.Snapshot()
+	p := c.prefix
+
+	metrics := []struct {
+		name string
+		typ  string
+		help string
+		val  uint32
+	}{
+		{
+			name: p + "pool_hit_total",
+			typ:  "counter",
+			help: "Number of times a connection was found in the pool",
+			val:  s.Hits,
+		},
+		{
+			name: p + "pool_miss_total",
+			typ:  "counter",
+			help: "Number of times a connection was not found in the pool",
+			val:  s.Misses,
+		},
+		{
+			name: p + "pool_timeout_total",
+			typ:  "counter",
+			help: "Number of times a timeout occurred when looking for a connection in the pool",
+			val:  s.Timeouts,
+		},
+		{
+			name: p + "pool_conn_total_current",
+			typ:  "gauge",
+			help: "Current number of connections in the pool",
+			val:  s.TotalConns,
+		},
+		{
+			name: p + "pool_conn_idle_current",
+			typ:  "gauge",
+			help: "Current number of idle connections in the pool",
+			val:  s.IdleConns,
+		},
+		{
+			name: p + "pool_conn_stale_total",
+			typ:  "counter",
+			help: "Number of times a connection was removed from the pool because it was stale",
+			val:  s.StaleConns,
+		},
+	}
+
+	for _, m := range metrics {
+		if _, err := fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n%s %d\n", m.name, m.help, m.name, m.typ, m.name, m.val); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ServeHTTP serves the pool metrics in text exposition format.
+func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	_ = c.WriteText(w)
 }

@@ -10,8 +10,8 @@ Canonical repository: `git@git.zt:hanzoai/kv.git` (promoted from `hanzoai/kv-go`
 | `mock/` | Go (`hanzo.ai/kv/mock`, package `kvmock`) | In-process test mock (`NewClientMock`, `NewClusterMock`) typed against `hanzo.ai/kv`. |
 | `lock/` | Go (`hanzo.ai/kv/lock`, `hanzo.ai/kv/lock/kv`, `hanzo.ai/kv/lock/kv/kvgo`) | Distributed mutex (`redsync`) and `kvgo.NewPool(kv.UniversalClient)` adapter. |
 | `cmd/` | Go (`hanzo.ai/kv/cmd`, package `cmd`) | Command string/argument formatting (`CmdString`, `CmdsString`, `AppendCmd`). |
+| `metrics/` | Go (`hanzo.ai/kv/metrics`, package `metrics`) | Zero-dep stdlib pool stats collector (`NewCollector`, `Snapshot`, `WriteText`, `ServeHTTP`). |
 | `o11y/` | Go sub-module (`hanzo.ai/kv/o11y`, package `o11y`, tag `o11y/v1.x.x`) | Tracing and metrics hooks (`InstrumentTracing`, `InstrumentMetrics`). |
-| `metrics/` | Go sub-module (`hanzo.ai/kv/metrics`, package `metrics`, tag `metrics/v1.x.x`) | Pool stats collector (`NewCollector`). |
 | `rust/` | Rust crate `hanzo-kv` (`Cargo.toml`, `src/{lib.rs,codec.rs,transport.rs}`) | Native Pure-PQ mTLS 1.3 (`MLKEM1024` + `ML-DSA-65/87`, `Resumption::in_memory_sessions(64)`) + `0600` UDS binary ZAP `302` client (`get`, `set`, `set_ex`, `del`, `incr`, `cas_del`, `cas_extend`, `rate_limit`, `publish`, `ping`). |
 | `cpp/` | C99 / C++23 (`include/hanzo_kv.h`, `CMakeLists.txt`) | Header-only C99 FFI declaration + C++ RAII wrapper (`hanzo::kv`) aligned with `zapdb-ffi` (`include/zapdb.h`) and `ZAP_MSG_KV_BIN = 302`. |
 

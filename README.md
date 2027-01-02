@@ -15,8 +15,8 @@ hanzoai/kv/
 ├── mock/                  # In-process test mock (`hanzo.ai/kv/mock`)
 ├── lock/                  # Distributed mutex (`hanzo.ai/kv/lock`, `hanzo.ai/kv/lock/kv/kvgo`)
 ├── cmd/                   # Command formatting helpers (`hanzo.ai/kv/cmd`)
+├── metrics/               # Zero-dep stdlib pool metrics collector (`hanzo.ai/kv/metrics`)
 ├── o11y/                  # Observability sub-module (`hanzo.ai/kv/o11y`)
-├── metrics/               # Pool metrics collector sub-module (`hanzo.ai/kv/metrics`)
 ├── rust/                  # Native Rust client crate (`hanzo-kv`)
 │   ├── Cargo.toml
 │   └── src/
@@ -45,7 +45,7 @@ hanzoai/kv/
 
 ## Go (`hanzo.ai/kv`)
 
-The canonical Go module path is `hanzo.ai/kv` (`package kv`, `v1.0.0`+) with built-in `hanzo.ai/kv/mock`, `hanzo.ai/kv/lock`, `hanzo.ai/kv/cmd`, and companion `hanzo.ai/kv/o11y` and `hanzo.ai/kv/metrics` sub-modules.
+The canonical Go module path is `hanzo.ai/kv` (`package kv`, `v1.0.0`+) with built-in `hanzo.ai/kv/mock`, `hanzo.ai/kv/lock`, `hanzo.ai/kv/cmd`, `hanzo.ai/kv/metrics`, and companion `hanzo.ai/kv/o11y` sub-module.
 
 ```go
 package main

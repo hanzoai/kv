@@ -1,26 +1,22 @@
-# Prometheus Metric Collector
+# KV Pool Metrics Collector
 
-This package implements a [`prometheus.Collector`](https://pkg.go.dev/github.com/prometheus/client_golang@v1.12.2/prometheus#Collector)
-for collecting metrics about the connection pool used by the various kv clients.
-Supported clients are `kv.Client`, `kv.ClusterClient`, `kv.Ring` and `kv.UniversalClient`.
+Pure-Go stdlib collector exporting connection pool stats (`kv.Client`, `kv.ClusterClient`, `kv.Ring`, `kv.UniversalClient`) in OpenMetrics / VictoriaMetrics text exposition format with zero external dependencies.
 
 ### Example
 
 ```go
 client := kv.NewClient(options)
-collector := metrics.NewCollector(namespace, subsystem, client)
-prometheus.MustRegister(collector)
+collector := metrics.NewCollector("hanzo", "kv", client)
+http.Handle("/metrics", collector)
 ```
 
 ### Metrics
 
-| Name                      | Type           | Description                                                                 |
-|---------------------------|----------------|-----------------------------------------------------------------------------|
-| `pool_hit_total`          | Counter metric | number of times a connection was found in the pool                          |
-| `pool_miss_total`         | Counter metric | number of times a connection was not found in the pool                      |
-| `pool_timeout_total`      | Counter metric | number of times a timeout occurred when getting a connection from the pool  |
-| `pool_conn_total_current` | Gauge metric   | current number of connections in the pool                                   |
-| `pool_conn_idle_current`  | Gauge metric   | current number of idle connections in the pool                              |
-| `pool_conn_stale_total`   | Counter metric | number of times a connection was removed from the pool because it was stale |
-
-
+| Name                      | Type    | Description                                                                |
+|---------------------------|---------|----------------------------------------------------------------------------|
+| `pool_hit_total`          | counter | number of times a connection was found in the pool                         |
+| `pool_miss_total`         | counter | number of times a connection was not found in the pool                     |
+| `pool_timeout_total`      | counter | number of times a timeout occurred when getting a connection from the pool |
+| `pool_conn_total_current` | gauge   | current number of connections in the pool                                  |
+| `pool_conn_idle_current`  | gauge   | current number of idle connections in the pool                             |
+| `pool_conn_stale_total`   | counter | number of times a connection was removed from the pool because it was stale|
